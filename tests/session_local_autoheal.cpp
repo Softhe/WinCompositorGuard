@@ -118,6 +118,82 @@ static void test_handle_validation() {
     check(!matches_dwm_thread(GetCurrentThread(), thread), "Reject a thread with the wrong owner");
 }
 
+// The direct reader must see the same threads as the system-wide scan it replaces.
+static void test_direct_thread_reader() {
+    UniqueHandle release(CreateEventW(nullptr, TRUE, FALSE, nullptr), CloseHandle);
+    check(!!release, "Create the thread release event");
+    std::vector<std::thread> parked;
+    for (int i = 0; i < 4; ++i) {
+        parked.emplace_back([&] { WaitForSingleObject(release.get(), INFINITE); });
+    }
+    ThreadSamples direct;
+    const bool complete = DwmThreadReader::read_threads(GetCurrentProcess(), direct);
+    const auto processes = NtScanner{}.snapshot();
+    SetEvent(release.get());
+    for (auto& thread : parked) thread.join();
+
+    check(complete && direct.size() >= 5, "Read every thread of a process directly");
+    const auto& scanned = processes.at(GetCurrentProcessId()).threads;
+    for (const auto& [tid, thread] : direct) {
+        const auto match = scanned.find(tid);
+        check(match != scanned.end() && match->second.creationTime == thread.creationTime &&
+              match->second.totalTime100ns >= thread.totalTime100ns,
+              "The direct reader and the system scan disagree about a thread");
+    }
+    check(!DwmThreadReader::read_threads(nullptr, direct) && direct.size() == 0,
+          "An unreadable process must not look like one without threads");
+}
+
+static void test_sampling_window() {
+    const double hz = 240.0, frame = 1000.0 / hz;
+    check(dwm_window_is_healthy(24, 24 * frame, frame, hz), "A steady window at full rate may end early");
+    check(!dwm_window_is_healthy(23, 23 * frame, frame, hz), "Less than 100 ms of frames is not enough");
+    check(!dwm_window_is_healthy(24, 24 * frame / 0.78, frame / 0.78, hz), "A degraded rate needs the full window");
+    check(!dwm_window_is_healthy(60, 63 * frame, 4 * frame, hz), "One long frame needs the full window");
+    check(!dwm_window_is_healthy(8, 8 * 1000.0 / 60.0, 1000.0 / 60.0, 60.0), "Too few frames at 60 Hz");
+    check(!dwm_window_is_healthy(24, 24 * frame, frame, 0.0), "An unknown clock is never healthy");
+}
+
+// The probe only pays for DWM's CPU use while observe_dwm would accept the result.
+static void test_recovery_watch() {
+    GuardConfig cfg;
+    cfg.dwmHealSeconds = 600.0; // evidence may build up, but nothing here can restart the real DWM
+    StabilityEngine engine(cfg, CpuTopology{}, true);
+    check(engine.recovery_watch(1.0).enabled && !engine.recovery_watch(1.0).suspicious, "Watch by default");
+
+    CompositorStats slow{};
+    slow.valid = true;
+    slow.dwmHz = 60.0;
+    slow.dwmTargetHz = 240.0;
+    const DwmCpu busy{DwmThread{{1, 100, 1000}, 101, 1001}, 90.0, 90.0};
+    double now = qpc_now_ms();
+    engine.observe_dwm(busy, slow, now - 10.0, now);
+    check(engine.recovery_watch(now).suspicious, "A bad probe keeps the following windows at full length");
+    auto good = slow;
+    good.dwmHz = 240.0;
+    now = qpc_now_ms();
+    engine.observe_dwm({}, good, now - 1.0, now);
+    check(!engine.recovery_watch(now).suspicious, "A healthy probe ends the suspicion");
+
+    cfg.autoHealDwm = false;
+    check(!engine.recovery_watch(1.0).enabled, "auto_heal_dwm = 0 needs no CPU readings");
+    cfg.autoHealDwm = true;
+    cfg.autoHealMode = AutoHealMode::Off;
+    check(!engine.recovery_watch(1.0).enabled, "auto_heal_mode = off needs no CPU readings");
+    cfg.autoHealMode = AutoHealMode::Countdown;
+    cfg.paused.store(true);
+    check(!engine.recovery_watch(1.0).enabled, "A paused guard needs no CPU readings");
+}
+
+static void test_monitor_stops_promptly() {
+    CompositorMonitor monitor;
+    monitor.start(/*lowOverhead=*/true);
+    Sleep(700); // past the sampling window, inside the pause between two probes
+    const double begin = qpc_now_ms();
+    monitor.stop();
+    check(qpc_now_ms() - begin < 1000.0, "Stopping must not wait for the pause between probes");
+}
+
 static void test_heal_backoff() {
     const double minute = 60000.0;
     const double base = minute;
@@ -148,4 +224,8 @@ int main() {
     test_elapsed_time();
     test_resets();
     test_handle_validation();
+    test_direct_thread_reader();
+    test_sampling_window();
+    test_recovery_watch();
+    test_monitor_stops_promptly();
 }
