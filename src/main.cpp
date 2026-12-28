@@ -2027,15 +2027,15 @@ public:
             alivePids.insert(pid);
             for (const auto& [tid, thread] : p2.threads) aliveTids.insert(tid);
             auto it1 = prev.find(pid);
-            if (it1 == prev.end() || it1->second.creationTime != p2.creationTime) continue;
-            const auto& p1 = it1->second;
+            const bool measured = it1 != prev.end() && it1->second.creationTime == p2.creationTime;
+            const auto& p1 = measured ? it1->second : p2;
 
-            double procCorePct = (p2.totalTime100ns - p1.totalTime100ns) / (dtSec * 100000.0);
+            double procCorePct = measured ? (p2.totalTime100ns - p1.totalTime100ns) / (dtSec * 100000.0) : 0.0;
             if (procCorePct < 0.0) procCorePct = 0.0;
             totalCorePct += procCorePct;
             double privMb = p2.privateBytes / (1024.0 * 1024.0);
 
-            if (&p2 == localDwm && dwm_identity(p1) == dwm_identity(p2)) {
+            if (measured && &p2 == localDwm && dwm_identity(p1) == dwm_identity(p2)) {
                 sum.dwmCpuPct = procCorePct;
             }
 
@@ -2047,7 +2047,7 @@ public:
             // ordinary process. 16 and above is the realtime class and MMCSS-managed audio/video
             // work, which is only touched when the user opts in. The app the user is looking at
             // is reported but never demoted.
-            if (cfg_.neutralizeRunawayPrio15 && !isImmune && !isExcluded) {
+            if (measured && cfg_.neutralizeRunawayPrio15 && !isImmune && !isExcluded) {
                 const bool isForeground = (pid == fgPid);
                 for (const auto& [tid, t2] : p2.threads) {
                     auto tit = p1.threads.find(tid);
@@ -2105,8 +2105,8 @@ public:
                     apply_affinity(pid, p2, topo_.interactiveLaneMask, /*isInteractive=*/true);
                     disable_power_throttling(pid, p2);
                 } else if (!isInteractive && !isImmune) {
-                    bool isHeavy = (procCorePct >= cfg_.autoIsolateCpuPct) ||
-                                   (privMb >= cfg_.autoIsolatePrivMb) ||
+                    bool isHeavy = (measured && (procCorePct >= cfg_.autoIsolateCpuPct ||
+                                                privMb >= cfg_.autoIsolatePrivMb)) ||
                                    (cfg_.compilerThrottleProcs.count(p2.lowerName) > 0) ||
                                    (cfg_.lowGpuPrioProcs.count(p2.lowerName) > 0);
                     if (isHeavy) {
