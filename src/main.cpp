@@ -2129,7 +2129,7 @@ public:
                 }
             }
         }
-        if (!cfg_.monitorOnly && !cfg_.paused.load()) relieve_starved_compilers(prev, cur, dtSec);
+        if (RELIEF_LANE_SHARE > 0 && !cfg_.monitorOnly && !cfg_.paused.load()) relieve_starved_compilers(prev, cur, dtSec);
 
         // Prune exited PIDs/TIDs so caches stay bounded forever
         for (auto it = runawayStreaks_.begin(); it != runawayStreaks_.end(); ) {
@@ -2423,7 +2423,12 @@ public:
 
 private:
     static constexpr int RETIRED_AFFINITY_TICKS = 5;
-    static constexpr double RELIEF_LANE_SHARE = 0.5;    // CPUs a starved build is helped to, as part of its lane
+    // Experimental builds can isolate inherited-state handling with a zero relief budget.
+#ifndef WCG_RELIEF_PERCENT
+#define WCG_RELIEF_PERCENT 25
+#endif
+    static_assert(WCG_RELIEF_PERCENT >= 0 && WCG_RELIEF_PERCENT <= 100);
+    static constexpr double RELIEF_LANE_SHARE = WCG_RELIEF_PERCENT / 100.0;
     static constexpr double STARVED_CORE_SHARE = 0.10;  // of one CPU, while it has a thread ready to run
     static constexpr int RELIEF_TICKS = 3;              // then back to Idle, which shows whether help is still needed
 
