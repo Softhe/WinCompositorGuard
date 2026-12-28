@@ -2124,7 +2124,10 @@ public:
 
             // 4. Background Compiler Governor
             if (cfg_.throttleCompilers && cfg_.compilerThrottleProcs.count(p2.lowerName)) {
-                if (p2.basePriority > 4 && !is_lifted_compiler(pid, p2)) {
+                // While other work starves the build, a new compiler is throttled by its second scan only.
+                // Frozen in the middle of starting up, it can block every other compiler that starts.
+                const bool wait = !measured && starvedBuildTicks_ > 0;
+                if (p2.basePriority > 4 && !wait && !is_lifted_compiler(pid, p2)) {
                     throttle_compiler(pid, p2);
                 }
             }
@@ -2425,7 +2428,7 @@ private:
     static constexpr int RETIRED_AFFINITY_TICKS = 5;
     // Experimental builds can isolate inherited-state handling with a zero relief budget.
 #ifndef WCG_RELIEF_PERCENT
-#define WCG_RELIEF_PERCENT 25
+#define WCG_RELIEF_PERCENT 50
 #endif
     static_assert(WCG_RELIEF_PERCENT >= 0 && WCG_RELIEF_PERCENT <= 100);
     static constexpr double RELIEF_LANE_SHARE = WCG_RELIEF_PERCENT / 100.0;
@@ -2495,6 +2498,7 @@ private:
             if (SetPriorityClass(process.get(), owned.originalClass)) reset_power_throttling(process.get());
         }
         throttledCompilers_.clear();
+        starvedBuildTicks_ = 0;
     }
 
     void restore_power_throttling_unlocked() {
@@ -2921,6 +2925,7 @@ private:
     // class back for RELIEF_TICKS ticks. The journal is not touched: its record already holds the
     // original class, and a lifted process is recovered from the same record.
     void relieve_starved_compilers(const ProcessSamples& prev, const ProcessSamples& cur, double dtSec) {
+        if (starvedBuildTicks_ > 0) --starvedBuildTicks_;
         if (throttledCompilers_.empty()) return;
         struct Starved { uint32_t pid; OwnedThrottle* owned; };
         std::vector<Starved> starved;
@@ -2949,6 +2954,7 @@ private:
         const int laneCpus = std::popcount(static_cast<uint64_t>(confined ? topo_.workloadLaneMask : topo_.fullMask));
         const int target = std::max(1, static_cast<int>(std::ceil(laneCpus * RELIEF_LANE_SHARE)));
         if (buildCores >= target) return; // the build as a whole is moving
+        starvedBuildTicks_ = RELIEF_TICKS + 2; // long enough to reach the lift after this one
         // Oldest first: a build needs its earliest files, and finishing them frees their slots.
         std::sort(starved.begin(), starved.end(), [](const Starved& a, const Starved& b) {
             return a.owned->creationTime < b.owned->creationTime;
@@ -3025,6 +3031,7 @@ private:
     std::unordered_map<uint32_t, RetiredAffinity> retiredAffinity_;
     std::unordered_map<uint32_t, OwnedThreadPriority> demotedThreads_;
     std::unordered_map<uint32_t, OwnedThrottle> throttledCompilers_;
+    int starvedBuildTicks_ = 0; // above 0 while a recent scan has found the build starved
     std::unordered_map<uint32_t, uint64_t> powerThrottleDisabledPids_; // pid -> creation time
     std::wstring journalPath_;
     bool journalDirty_ = false;

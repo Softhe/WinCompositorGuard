@@ -960,6 +960,58 @@ void test_starvation_relief() {
     DeleteFileW(path.c_str());
 }
 
+// Rules that need only a name apply to a process in its first scan. The ones that compare two scans do not.
+void test_first_sight(const TestMasks& masks) {
+    Child first(L"idle"), second(L"idle"), heavy(L"idle");
+    for (const Child* child : {&first, &second, &heavy}) set_mask(*child, masks.baseline());
+    const DWORD baseline = GetPriorityClass(first.handle());
+    if (baseline != NORMAL_PRIORITY_CLASS && baseline != BELOW_NORMAL_PRIORITY_CLASS) {
+        std::cerr << "Skipping the first-sight check: the test itself runs at an unusual priority.\n";
+        return;
+    }
+    auto cfg = test_config();
+    cfg.throttleCompilers = true;
+    UniqueHandle shutdown(CreateEventW(nullptr, TRUE, FALSE, nullptr), CloseHandle);
+    check(!!shutdown, "create first-sight shutdown event");
+    const auto idle = [](const Child& child) { return GetPriorityClass(child.handle()) == IDLE_PRIORITY_CLASS; };
+    const auto confined = [&](const Child& child) { return read_mask(child.handle()) == masks.oneWorkloadCpu; };
+    const auto untouched = [&](const Child& child) { return !idle(child) && read_mask(child.handle()) == masks.baseline(); };
+
+    Samples all{{first.pid, compiler_sample(first, false)}, {heavy.pid, sample_for(heavy.pid)}};
+    all.at(heavy.pid).lowerName = L"some-app.exe";
+    all.at(heavy.pid).totalTime100ns = 3600LL * 10000000; // an hour of CPU time, but none of it measured
+    for (const bool monitorOnly : {true, false}) {
+        cfg.monitorOnly = monitorOnly;
+        cfg.paused.store(!monitorOnly);
+        StabilityEngine engine(cfg, masks.topology(), true, shutdown.get());
+        engine.step({}, all, 1.0);
+        check(untouched(first) && untouched(heavy), "a paused or monitor-only guard acted on first sight");
+    }
+    cfg.paused.store(false);
+
+    StabilityEngine engine(cfg, masks.topology(), true, shutdown.get());
+    engine.step({}, all, 1.0);
+    check(idle(first) && confined(first), "a compiler was not governed when it was first seen");
+    check(untouched(heavy), "a process was called heavy before its CPU use was measured");
+    engine.step(all, all, 1.0);
+    check(confined(heavy), "a process with heavy memory use was not confined by its second scan");
+
+#if !defined(WCG_RELIEF_PERCENT) || WCG_RELIEF_PERCENT > 0
+    // While a build is starved, a new compiler is confined at once but throttled by its second scan.
+    all.at(first.pid) = compiler_sample(first, true);
+    engine.step(all, all, 1.0);
+    check(!idle(first), "the starved compiler was not lifted");
+    Samples more = all;
+    more.emplace(second.pid, compiler_sample(second, false));
+    engine.step(all, more, 1.0);
+    check(!idle(second) && confined(second), "a new compiler was throttled while the build was starved");
+    engine.step(more, more, 1.0);
+    check(idle(second), "a new compiler was never throttled after a starved build");
+#endif
+    check(engine.set_paused(true), "pause after the first-sight checks");
+    check(untouched(first) && untouched(second) && untouched(heavy), "pause did not restore what first sight changed");
+}
+
 std::wstring wide_arg(const std::string& value) {
     return {value.begin(), value.end()};
 }
@@ -1403,6 +1455,7 @@ int main(int argc, char** argv) {
         test_inherited_affinity(masks);
         test_refused_affinity_restore(masks);
         test_failed_shutdown(masks);
+        test_first_sight(masks);
         test_crash_journal(masks);
         test_journal_retry(masks);
         test_handoff(masks, L"cooperative", MaintenanceAccess::Ready);
