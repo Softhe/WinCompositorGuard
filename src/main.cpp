@@ -1472,10 +1472,14 @@ public:
     const_iterator begin() const { return items_.begin(); }
     const_iterator end() const { return items_.end(); }
     size_t size() const { return items_.size(); }
-    void clear() { items_.clear(); } // keeps the capacity for the next scan
+    void clear() { items_.clear(); index_.clear(); } // keeps the capacity for the next scan
     void reserve(size_t n) { items_.reserve(n); }
 
     const_iterator find(uint32_t tid) const {
+        if (!index_.empty()) {
+            const auto it = index_.find(tid);
+            return it == index_.end() ? items_.end() : items_.begin() + it->second;
+        }
         return std::find_if(items_.begin(), items_.end(), [tid](const value_type& v) { return v.first == tid; });
     }
     ThreadSample& at(uint32_t tid) {
@@ -1484,13 +1488,23 @@ public:
         return it->second;
     }
     void emplace(uint32_t tid, const ThreadSample& sample) {
-        if (find(tid) == items_.end()) items_.emplace_back(tid, sample);
+        if (find(tid) == items_.end()) append(tid, sample);
     }
     // For the scanner: the kernel never lists a thread twice, so skip the duplicate check.
-    void append(uint32_t tid, const ThreadSample& sample) { items_.emplace_back(tid, sample); }
+    void append(uint32_t tid, const ThreadSample& sample) {
+        items_.emplace_back(tid, sample);
+        // Keep small snapshots contiguous and avoid a linear search per thread on large ones.
+        if (items_.size() == 64) {
+            index_.reserve(items_.size());
+            for (size_t i = 0; i < items_.size(); ++i) index_.emplace(items_[i].first, i);
+        } else if (items_.size() > 64) {
+            index_.emplace(tid, items_.size() - 1);
+        }
+    }
 
 private:
     std::vector<value_type> items_;
+    std::unordered_map<uint32_t, size_t> index_;
 };
 
 struct ProcSample {
