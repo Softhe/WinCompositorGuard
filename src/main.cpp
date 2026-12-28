@@ -2176,22 +2176,9 @@ public:
         return pendingHeal_;
     }
 
-    DwmRestart confirm_pending_auto_heal() {
+    void request_pending_auto_heal() {
         std::lock_guard<std::mutex> lk(mu_);
-        pendingHeal_.reset();
-        pendingHealthyStreak_ = 0;
-        dwmStall_.reset();
-        dwmDegraded_.reset();
-        if (!elevated_ || cfg_.monitorOnly || cfg_.paused.load() || shutdown_pending()) {
-            return DwmRestart::Failed;
-        }
-        const auto result = restart_dwm_unlocked();
-        if (result == DwmRestart::Restarted) {
-            begin_heal_cooldown_unlocked();
-        } else {
-            observeDwmAfterMs_ = qpc_now_ms();
-        }
-        return result;
+        if (pendingHeal_) healRequestedMs_ = qpc_now_ms();
     }
 
     void cancel_pending_auto_heal() {
@@ -2230,6 +2217,24 @@ public:
             (cpu.hotThreadPct >= cfg_.dwmDegradedCpuThreshold || cpu.totalCpuPct >= cfg_.dwmDegradedCpuThreshold + 10.0);
 
         if (pendingHeal_.has_value()) {
+            // Wait for a complete observation taken after the toast closed.
+            if (healRequestedMs_ > 0.0) {
+                if (startMs < healRequestedMs_ && qpc_now_ms() - healRequestedMs_ <= DWM_MAX_OBSERVATION_AGE_MS) return;
+                const bool confirmed = startMs >= healRequestedMs_ && endMs > startMs &&
+                    qpc_now_ms() - healRequestedMs_ <= DWM_MAX_OBSERVATION_AGE_MS &&
+                    pendingTarget_ == cpu.hotThread.process && cpu.hotThread.tid &&
+                    (severeStall || degradedSpin);
+                pendingHeal_.reset();
+                pendingHealthyStreak_ = 0;
+                healRequestedMs_ = 0.0;
+                dwmStall_.reset();
+                dwmDegraded_.reset();
+                if (confirmed && restart_dwm_unlocked(&cpu.hotThread, endMs) == DwmRestart::Restarted)
+                    begin_heal_cooldown_unlocked();
+                else
+                    observeDwmAfterMs_ = qpc_now_ms();
+                return;
+            }
             if (!severeStall && !degradedSpin) {
                 if (++pendingHealthyStreak_ >= 2) {
                     pendingHeal_.reset();
@@ -2258,6 +2263,8 @@ public:
             dwmDegraded_.reset();
             if (healToastHwnd_ && (cfg_.autoHealMode == AutoHealMode::Countdown ||
                                    cfg_.autoHealMode == AutoHealMode::Notify)) {
+                pendingTarget_ = cpu.hotThread.process;
+                healRequestedMs_ = 0.0;
                 pendingHeal_ = PendingHealInfo{
                     comp.dwmHz,
                     refHz,
@@ -2546,7 +2553,6 @@ private:
 
     void write_journal_unlocked() {
         if (!journalDirty_) return;
-        journalDirty_ = false;
         if (journalPath_.empty()) return;
         // The file exists for as long as the daemon runs, even with nothing owned: its presence
         // after an unclean exit is what tells the next start that recovery is complete.
@@ -2574,8 +2580,16 @@ private:
             std::ofstream f{std::filesystem::path(temp), std::ios::binary | std::ios::trunc};
             if (!f) return;
             f << out.str();
+            f.close();
+            if (!f) {
+                DeleteFileW(temp.c_str());
+                return;
+            }
         }
-        if (!MoveFileExW(temp.c_str(), journalPath_.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        // Keep ownership dirty until a complete replacement succeeds. The next scan retries.
+        if (MoveFileExW(temp.c_str(), journalPath_.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            journalDirty_ = false;
+        } else {
             DeleteFileW(temp.c_str());
         }
     }
@@ -2889,6 +2903,8 @@ private:
     DwmStall dwmDegraded_;
     HWND healToastHwnd_ = nullptr;
     std::optional<PendingHealInfo> pendingHeal_;
+    DwmProcess pendingTarget_{};
+    double healRequestedMs_ = 0.0;
     int pendingHealthyStreak_ = 0;
     double observeDwmAfterMs_ = 0.0;
     bool userPaused_ = false;
@@ -3802,7 +3818,7 @@ private:
             if (r == Result::Canceled) {
                 engine_->cancel_pending_auto_heal();
             } else if (r == Result::HealNow || r == Result::TimedOut) {
-                engine_->confirm_pending_auto_heal();
+                engine_->request_pending_auto_heal();
             }
         }
         if (quitOnClose_) PostQuitMessage(0);
