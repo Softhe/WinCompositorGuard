@@ -1637,6 +1637,10 @@ static DwmCpu sample_dwm_cpu(const ProcSample* before, const ProcSample* after, 
 // and scheduling overhead, while discarding evidence across longer gaps.
 constexpr double DWM_MAX_OBSERVATION_AGE_MS = 4000.0;
 
+// How long after the countdown (or Heal Now) the confirming probe may start. The probe that is
+// running at that moment does not count, and a badly stalled DWM stretches every probe.
+constexpr double HEAL_CONFIRM_WINDOW_MS = 10000.0;
+
 class DwmStall {
 public:
     bool observe(const DwmThread& thread, bool unhealthy, double startMs, double endMs,
@@ -2176,9 +2180,11 @@ public:
         return pendingHeal_;
     }
 
-    void request_pending_auto_heal() {
+    // The countdown ran out or the user chose Heal Now. The restart itself waits for observe_dwm()
+    // to see one more bad probe, so a DWM that has recovered in the meantime is left alone.
+    void request_pending_auto_heal(double requestedMs = qpc_now_ms()) {
         std::lock_guard<std::mutex> lk(mu_);
-        if (pendingHeal_) healRequestedMs_ = qpc_now_ms();
+        if (pendingHeal_) healRequestedMs_ = requestedMs;
     }
 
     void cancel_pending_auto_heal() {
@@ -2217,13 +2223,18 @@ public:
             (cpu.hotThreadPct >= cfg_.dwmDegradedCpuThreshold || cpu.totalCpuPct >= cfg_.dwmDegradedCpuThreshold + 10.0);
 
         if (pendingHeal_.has_value()) {
-            // Wait for a complete observation taken after the toast closed.
             if (healRequestedMs_ > 0.0) {
-                if (startMs < healRequestedMs_ && qpc_now_ms() - healRequestedMs_ <= DWM_MAX_OBSERVATION_AGE_MS) return;
-                const bool confirmed = startMs >= healRequestedMs_ && endMs > startMs &&
-                    qpc_now_ms() - healRequestedMs_ <= DWM_MAX_OBSERVATION_AGE_MS &&
-                    pendingTarget_ == cpu.hotThread.process && cpu.hotThread.tid &&
-                    (severeStall || degradedSpin);
+                // Wait for a probe that began after the toast closed.
+                if (startMs < healRequestedMs_) return;
+                const bool unhealthy = severeStall || degradedSpin;
+                const bool confirmed = unhealthy && startMs - healRequestedMs_ <= HEAL_CONFIRM_WINDOW_MS &&
+                    endMs > startMs && endMs - startMs <= DWM_MAX_OBSERVATION_AGE_MS &&
+                    qpc_now_ms() - endMs <= DWM_MAX_OBSERVATION_AGE_MS &&
+                    cpu.hotThread.tid && pendingTarget_ == cpu.hotThread.process;
+                if (!confirmed) {
+                    log(unhealthy ? "AUTO-HEAL: Could not confirm the stall in time -> no restart, still watching."
+                                  : "AUTO-HEAL: DWM recovered before the restart -> left it running.");
+                }
                 pendingHeal_.reset();
                 pendingHealthyStreak_ = 0;
                 healRequestedMs_ = 0.0;

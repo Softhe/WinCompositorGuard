@@ -189,6 +189,84 @@ public:
     CompositorStats stats{.dwmHz = 10.0, .dwmTargetHz = 60.0, .valid = true};
 };
 
+// After the countdown, only a bad probe that began later may restart DWM.
+void test_heal_confirmation() {
+    struct Pending : AutoHealTest {
+        HWND toast = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
+        Pending() {
+            check(toast != nullptr, "create a stand-in toast window");
+            cfg.autoHealMode = AutoHealMode::Countdown;
+            engine.set_heal_toast_hwnd(toast);
+            observe();
+            observe();
+            check(engine.pending_heal_info().has_value(), "a lasting stall did not start the countdown");
+            expect_running("the countdown restarted the compositor by itself");
+        }
+        ~Pending() { DestroyWindow(toast); }
+        void expect_running(const char* message) {
+            check(WaitForSingleObject(child.handle(), 0) == WAIT_TIMEOUT, message);
+        }
+        void expect_left_alone(const char* message) {
+            expect_running(message);
+            check(!engine.pending_heal_info(), "a finished countdown is still pending");
+        }
+    };
+    {
+        Pending test;
+        test.engine.request_pending_auto_heal();
+        test.expect_running("the request itself restarted the compositor");
+        test.expect_restart();
+        check(!test.engine.pending_heal_info(), "the restart left its countdown pending");
+    }
+    {
+        Pending test;
+        const double startedBefore = qpc_now_ms();
+        Sleep(2);
+        test.engine.request_pending_auto_heal();
+        test.observe(startedBefore);
+        test.expect_running("a probe from before the request confirmed the restart");
+        check(test.engine.pending_heal_info().has_value(), "a probe from before the request ended the countdown");
+        test.expect_restart();
+    }
+    {
+        // A stalled DWM makes probes slow: the first one that counts can end well over 4 s later.
+        Pending test;
+        test.engine.request_pending_auto_heal(qpc_now_ms() - 6000.0);
+        test.expect_restart();
+    }
+    {
+        Pending test;
+        test.engine.request_pending_auto_heal(qpc_now_ms() - 60000.0);
+        test.observe();
+        test.expect_left_alone("a request from long ago (sleep, disabled healing) restarted the compositor");
+    }
+    {
+        Pending test;
+        test.engine.request_pending_auto_heal();
+        test.stats.dwmHz = 60.0;
+        test.observe();
+        test.expect_left_alone("a recovered compositor was restarted");
+        test.stats.dwmHz = 10.0;
+        test.observe();
+        test.expect_running("one bad probe after a recovery restarted the compositor");
+    }
+    {
+        Pending test;
+        test.engine.request_pending_auto_heal();
+        ++test.cpu.hotThread.process.creationTime;
+        test.observe();
+        test.expect_left_alone("a different compositor process confirmed the restart");
+    }
+    for (const bool pause : {true, false}) {
+        Pending test;
+        test.engine.request_pending_auto_heal();
+        if (pause) check(test.engine.set_paused(true), "pause during a requested heal");
+        else test.engine.cancel_pending_auto_heal();
+        test.observe();
+        test.expect_left_alone("a paused or canceled heal restarted the compositor");
+    }
+}
+
 void test_observe_dwm() {
     if (!current_interactive_session()) {
         std::cout << "Skipping DWM auto-heal checks in session 0.\n";
@@ -619,6 +697,62 @@ void write_journal(const std::wstring& path, const std::string& records) {
 
 bool file_exists(const std::wstring& path) {
     return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+std::string read_file(const std::wstring& path) {
+    std::ifstream in{std::filesystem::path(path), std::ios::binary};
+    return {std::istreambuf_iterator<char>(in), {}};
+}
+
+// A journal that cannot be written must be tried again by the next scan, even when nothing changes.
+void test_journal_retry(const TestMasks& masks) {
+    wchar_t tempDir[MAX_PATH]{};
+    check(GetTempPathW(MAX_PATH, tempDir) != 0, "locate the temporary directory");
+    const std::wstring path = std::wstring(tempDir) + L"wcg-journal-retry-" +
+        std::to_wstring(GetCurrentProcessId()) + L".journal";
+    const std::wstring temp = path + L".tmp";
+    Child workload(L"idle");
+    set_mask(workload, masks.baseline());
+    const Samples samples{{workload.pid, sample_for(workload.pid)}};
+    const std::string record = "A " + std::to_string(workload.pid) + " ";
+    auto cfg = test_config();
+    UniqueHandle shutdown(CreateEventW(nullptr, TRUE, FALSE, nullptr), CloseHandle);
+    check(!!shutdown, "create journal retry shutdown event");
+    StabilityEngine engine(cfg, masks.topology(), true, shutdown.get());
+    const auto lock = [](const std::wstring& file, DWORD disposition) {
+        return UniqueHandle(CreateFileW(file.c_str(), GENERIC_READ, 0, nullptr, disposition, FILE_ATTRIBUTE_NORMAL, nullptr),
+                            [](HANDLE h) { return h == INVALID_HANDLE_VALUE ? TRUE : CloseHandle(h); });
+    };
+    const auto journal_has_record = [&] { return read_file(path).find(record) != std::string::npos; };
+    engine.set_journal_path(path);
+
+    // The journal itself cannot be replaced.
+    auto held = lock(path, OPEN_EXISTING);
+    check(held.get() != INVALID_HANDLE_VALUE, "hold the journal open");
+    engine.step(samples, samples, 1.0);
+    check(read_mask(workload.handle()) == masks.oneWorkloadCpu, "journal retry workload was not confined");
+    held.reset();
+    check(!journal_has_record() && !file_exists(temp), "a blocked replacement changed the journal or left its copy");
+    engine.step(samples, samples, 1.0);
+    check(journal_has_record(), "a failed journal replacement was never retried");
+
+    // The new copy cannot be written. The old journal must survive until it can.
+    check(engine.set_paused(true) && engine.set_paused(false), "start the second journal retry clean");
+    engine.step({}, {}, 1.0);
+    check(!journal_has_record(), "the restored workload is still in the journal");
+    held = lock(temp, CREATE_ALWAYS);
+    check(held.get() != INVALID_HANDLE_VALUE, "hold the journal copy open");
+    engine.step(samples, samples, 1.0);
+    held.reset();
+    check(file_exists(path) && !journal_has_record(), "an unwritable copy damaged the journal");
+    engine.step(samples, samples, 1.0);
+    check(journal_has_record(), "a failed journal write was never retried");
+
+    check(DeleteFileW(path.c_str()), "remove the journal to detect a rewrite");
+    engine.step(samples, samples, 1.0);
+    check(!file_exists(path), "an unchanged journal was written again");
+    check(engine.set_paused(true), "restore after the journal retry checks");
+    engine.close_journal();
 }
 
 void test_crash_journal(const TestMasks& masks) {
@@ -1103,6 +1237,7 @@ int main(int argc, char** argv) {
         test_publication_and_scheduled_start();
         test_shutdown_resume();
         test_observe_dwm();
+        test_heal_confirmation();
         test_compiler_throttle();
         test_runaway_thread();
         test_tray_on_private_desktop();
@@ -1124,6 +1259,7 @@ int main(int argc, char** argv) {
         test_refused_affinity_restore(masks);
         test_failed_shutdown(masks);
         test_crash_journal(masks);
+        test_journal_retry(masks);
         test_handoff(masks, L"cooperative", MaintenanceAccess::Ready);
         test_handoff(masks, L"legacy", MaintenanceAccess::NoShutdownChannel);
         test_handoff(masks, L"stalled", MaintenanceAccess::Unavailable);
