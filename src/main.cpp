@@ -4958,6 +4958,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR commandTail, int) {
     std::thread guardThread([&]() {
         auto prevSnap = scanner.snapshot();
         double prevTime = qpc_now_ms();
+        if (WaitForSingleObject(stopWorker.get(), 0) == WAIT_TIMEOUT)
+            engine.step({}, prevSnap, cfg.pollIntervalMs / 1000.0);
         while (WaitForSingleObject(stopWorker.get(), cfg.pollIntervalMs) == WAIT_TIMEOUT) {
             auto curSnap = scanner.snapshot();
             double curTime = qpc_now_ms();
