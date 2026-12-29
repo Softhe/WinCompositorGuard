@@ -295,6 +295,16 @@ void test_observe_dwm() {
         std::cout << "Skipping DWM auto-heal checks in session 0.\n";
         return;
     }
+    {
+        AutoHealTest test;
+        test.stats = {.dwmHz = 24.0, .dwmTargetHz = 24.0, .primaryDisplayHz = 60, .valid = true};
+        test.observe();
+        test.observe();
+        test.expect_no_recovery("normal 24 Hz cadence triggered recovery");
+        test.stats.dwmHz = 5.0;
+        test.observe();
+        test.expect_restart();
+    }
     for (int scenario = 0; scenario < 4; ++scenario) {
         AutoHealTest test;
         if (scenario == 0) test.cfg.autoHealMode = AutoHealMode::Notify;
@@ -404,6 +414,18 @@ void test_observe_dwm() {
 }
 
 void test_affinity(const TestMasks& masks) {
+    {
+        Child other(L"idle");
+        auto cfg = test_config();
+        StabilityEngine engine(cfg, masks.topology(), true, nullptr);
+        auto sample = compositor_sample(other);
+        sample.sessionId = current_interactive_session();
+        const Samples samples{{other.pid, sample}};
+        const auto original = read_mask(other.handle());
+        engine.step({}, samples, 1.0, nullptr, true);
+        engine.step(samples, samples, 1.0);
+        check(read_mask(other.handle()) == original, "Name alone granted compositor affinity");
+    }
     Child workload(L"idle");
     auto cfg = test_config();
     UniqueHandle shutdown(CreateEventW(nullptr, TRUE, FALSE, nullptr), CloseHandle);
@@ -439,7 +461,7 @@ void test_affinity(const TestMasks& masks) {
         set_mask(compositor, masks.baseline());
         step();
         check(read_mask(workload.handle()) == masks.oneWorkloadCpu, "workload restriction widened");
-        check(read_mask(compositor.handle()) == masks.reserved, "compositor lane was not applied");
+        check(read_mask(compositor.handle()) == (candidate.sessionId ? masks.reserved : masks.baseline()), "incorrect compositor lane for session");
         if (candidate.sessionId != 0) {
             ++candidate.creationTime;
             check(engine.restart_dwm_cleanly() == DwmRestart::Failed, "identity mismatch was not reported as a failure");

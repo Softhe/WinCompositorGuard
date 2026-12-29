@@ -1428,9 +1428,15 @@ static bool query_output_mpo(IDXGIOutput* out) {
     return mpo;
 }
 
-static double composition_target(double composeHz, uint32_t primaryHz) {
+static bool valid_display_rate(double hz) {
+    return hz >= 20.0 && hz <= 1000.0;
+}
+
+static double composition_target(double composeHz, uint32_t primaryHz, double vblankHz = 0.0) {
     // A previous fast frame on a secondary display cannot establish today's target.
-    return composeHz >= 20.0 ? composeHz : static_cast<double>(primaryHz);
+    if (valid_display_rate(composeHz)) return composeHz;
+    if (valid_display_rate(primaryHz)) return primaryHz;
+    return valid_display_rate(vblankHz) ? vblankHz : 0.0;
 }
 
 static bool valid_flush_sample(double ms) {
@@ -2218,6 +2224,21 @@ public:
             if (cfg_.monitorOnly || cfg_.paused.load() || isExcluded) continue;
             if (accessDeniedPids_.count(pid)) continue;
 
+            // A name alone never authorizes compositor privileges. Retain the verified
+            // process handle while the setters recheck its creation time.
+            UniqueHandle compositor(nullptr, CloseHandle);
+            if (p2.lowerName == L"dwm.exe") {
+                if (p2.sessionId != current_interactive_session() || p2.pid != pid) continue;
+                compositor.reset(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
+#ifdef WCG_AFFINITY_LIFECYCLE_TEST
+                const auto expectedImage = testDwmSamples_ && testDwmSamples_->count(pid)
+                    ? get_self_exe_path() : system_dwm_image();
+#else
+                const auto expectedImage = system_dwm_image();
+#endif
+                if (!compositor || !matches_dwm_process(compositor.get(), dwm_identity(p2), expectedImage)) continue;
+            }
+
             // 1. WDDM GPU Priority Shield
             if (cfg_.enforceGpuPriorities && fnSetGpuPrio_) {
                 if (p2.lowerName == L"dwm.exe") {
@@ -2368,10 +2389,8 @@ public:
             return;
         }
 
-        const double refHz = (comp.dwmTargetHz > 30.0)
-            ? comp.dwmTargetHz
-            : ((comp.primaryDisplayHz > 30) ? static_cast<double>(comp.primaryDisplayHz) : comp.vblankHz);
-        const bool validClock = comp.valid && comp.dwmHz > 0.0 && refHz > 30.0;
+        const double refHz = composition_target(comp.dwmTargetHz, comp.primaryDisplayHz, comp.vblankHz);
+        const bool validClock = comp.valid && comp.dwmHz > 0.0 && refHz > 0.0;
         const double ratio = validClock ? (comp.dwmHz / refHz) : 1.0;
 
         // Tier 1: Severe DWM stall (e.g. < 45% of refresh rate + high DWM CPU)
@@ -3135,6 +3154,12 @@ public:
         running_.store(true);
         worker_ = std::thread([this, recovery]() { loop(recovery); });
     }
+#ifdef WCG_MONITOR_WAIT_TEST
+    bool wait_for_pause() {
+        std::unique_lock<std::mutex> lk(mu_);
+        return pauseReached_.wait_for(lk, std::chrono::seconds(10), [this] { return inPause_; });
+    }
+#endif
     void displays_changed() { displaysChanged_.store(true); }
     void stop() {
         {
@@ -3340,7 +3365,7 @@ private:
             st.remoteSession = GetSystemMetrics(SM_REMOTESESSION) != 0;
 
             // The tray needs the display's own VBlank rate only when nothing else gives a target clock.
-            if (detailed || (st.dwmTargetHz <= 30.0 && st.primaryDisplayHz <= 30)) {
+            if (detailed || st.dwmTargetHz == 0.0) {
                 if (!dxgi.output || to_lower(dxgi.boundDevice) != to_lower(disp.maxHzDeviceName)) dxgi.acquire(disp);
                 st.mpoSupported = dxgi.mpoSupported;
                 st.mpoOutputs = dxgi.mpoOutputs;
@@ -3362,7 +3387,14 @@ private:
             const double pauseMs = detailed ? 180.0
                 : std::max(2500.0, 2990.0 - (qpc_now_ms() - cycleStartMs));
             std::unique_lock<std::mutex> lk(mu_);
+#ifdef WCG_MONITOR_WAIT_TEST
+            inPause_ = true;
+            pauseReached_.notify_one();
+#endif
             wake_.wait_for(lk, std::chrono::duration<double, std::milli>(pauseMs), [this] { return !running_.load(); });
+#ifdef WCG_MONITOR_WAIT_TEST
+            inPause_ = false;
+#endif
         }
 
         dxgi.release();
@@ -3390,6 +3422,10 @@ private:
     std::atomic<bool> lowOverhead_{false};
     std::atomic<bool> running_{false};
     std::atomic<bool> displaysChanged_{false};
+#ifdef WCG_MONITOR_WAIT_TEST
+    std::condition_variable pauseReached_;
+    bool inPause_ = false;
+#endif
     std::condition_variable wake_; // ends the pause between probes when stop() is called
     std::thread worker_;
     mutable std::mutex mu_;
@@ -3865,12 +3901,10 @@ static void print_dashboard(
 
     std::cout << "\n  [COMPOSITOR HEALTH]\n";
     if (comp.valid) {
-        double refHz = (comp.dwmTargetHz > 30.0)
-            ? comp.dwmTargetHz
-            : ((comp.primaryDisplayHz > 30) ? static_cast<double>(comp.primaryDisplayHz) : comp.vblankHz);
+        const double refHz = composition_target(comp.dwmTargetHz, comp.primaryDisplayHz, comp.vblankHz);
         const char* health = "HEALTHY";
-        if (refHz > 30.0 && comp.dwmHz < refHz * 0.45) health = "CRITICAL STALL";
-        else if (refHz > 30.0 && comp.dwmHz < refHz * 0.80) health = "DEGRADED";
+        if (refHz > 0.0 && comp.dwmHz < refHz * 0.45) health = "CRITICAL STALL";
+        else if (refHz > 0.0 && comp.dwmHz < refHz * 0.80) health = "DEGRADED";
         std::cout << "    DwmFlush()      : " << std::setprecision(2) << comp.dwmAvgMs << " ms ("
                   << std::setprecision(1) << comp.dwmHz << " Hz / " << (int)std::lround(refHz)
                   << " Hz clock)  p95=" << comp.dwmP95Ms << " ms  max=" << comp.dwmMaxMs
@@ -4488,9 +4522,7 @@ static void update_tray_icon_and_tip() {
     if (!g_tray || !g_tray->hwnd) return;
     auto comp = g_tray->compMon->snapshot();
 
-    double refHz = (comp.dwmTargetHz > 30.0)
-        ? comp.dwmTargetHz
-        : static_cast<double>(comp.primaryDisplayHz);
+    const double refHz = composition_target(comp.dwmTargetHz, comp.primaryDisplayHz, comp.vblankHz);
 
     HICON icon = g_tray->iconGreen;
     const wchar_t* state = L"OK";
@@ -4503,7 +4535,7 @@ static void update_tray_icon_and_tip() {
         } else {
             state = L"PAUSED";
         }
-    } else if (comp.valid && refHz > 30.0) {
+    } else if (comp.valid && refHz > 0.0) {
         double ratio = comp.dwmHz / refHz;
         if (ratio < 0.45) { icon = g_tray->iconRed; state = L"STALLED"; }
         else if (ratio < 0.80) { icon = g_tray->iconYellow; state = L"DEGRADED"; }
@@ -4554,7 +4586,7 @@ static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             auto comp = g_tray->compMon->snapshot();
             wchar_t hdr[128]{};
             if (comp.valid) {
-                double refHz = (comp.dwmTargetHz > 30.0) ? comp.dwmTargetHz : static_cast<double>(comp.primaryDisplayHz);
+                const double refHz = composition_target(comp.dwmTargetHz, comp.primaryDisplayHz, comp.vblankHz);
                 unsigned targetHz = (unsigned)std::lround(refHz > 0.0 ? refHz : (double)comp.maxDisplayHz);
                 if (comp.maxDisplayHz > targetHz + 2) {
                     std::swprintf(hdr, 128, L"DWM: %.1f / %u Hz (max %u Hz, %.2f ms)",

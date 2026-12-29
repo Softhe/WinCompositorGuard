@@ -1,5 +1,6 @@
 #include <cstdlib>
 
+#define WCG_MONITOR_WAIT_TEST
 #include "../src/main.cpp"
 
 static void check(bool result, const char* message) {
@@ -107,6 +108,16 @@ static void test_handle_validation() {
     check(!matches_dwm_process(GetCurrentProcess(), process),
           "Reject a process whose image is not the Windows compositor");
 
+    if (sessionId) {
+        const auto image = get_self_exe_path();
+        check(matches_dwm_process(GetCurrentProcess(), process, image), "Accept matching test identity");
+        auto stale = process;
+        ++stale.creationTime;
+        check(!matches_dwm_process(GetCurrentProcess(), stale, image), "Reject a reused PID");
+        stale = process;
+        ++stale.sessionId;
+        check(!matches_dwm_process(GetCurrentProcess(), stale, image), "Reject another session");
+    }
     check(GetThreadTimes(GetCurrentThread(), &created, &exited, &kernel, &user) != FALSE,
           "Read the stand-in thread creation time");
     DwmThread thread{process, GetCurrentThreadId(), filetime_ticks(created)};
@@ -188,7 +199,7 @@ static void test_recovery_watch() {
 static void test_monitor_stops_promptly() {
     CompositorMonitor monitor;
     monitor.start(/*lowOverhead=*/true);
-    Sleep(700); // past the sampling window, inside the pause between two probes
+    check(monitor.wait_for_pause(), "Monitor did not reach its inter-probe pause");
     const double begin = qpc_now_ms();
     monitor.stop();
     check(qpc_now_ms() - begin < 1000.0, "Stopping must not wait for the pause between probes");
@@ -219,6 +230,10 @@ static void test_heal_backoff() {
 }
 
 int main() {
+    for (double hz : {20.0, 23.976, 24.0, 25.0, 29.97, 30.0, 60.0, 144.0, 240.0})
+        check(composition_target(hz, 60, 120) == hz, "Prefer a valid composition clock");
+    check(composition_target(0, 24, 60) == 24 && composition_target(1001, 0, 25) == 25 &&
+          composition_target(19, 0, 0) == 0, "Validate fallback clocks");
     test_heal_backoff();
     test_selection_and_cpu();
     test_elapsed_time();
