@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -1456,6 +1457,7 @@ struct ThreadSample {
     int32_t priority = 0;
     int32_t basePriority = 0;
     uint32_t contextSwitches = 0;
+    bool ready = false; // wants to run but had no CPU at the moment of the scan
 };
 
 struct ProcSample {
@@ -1541,6 +1543,9 @@ public:
                     ts.priority = ti.Priority;
                     ts.basePriority = ti.BasePriority;
                     ts.contextSwitches = ti.ContextSwitches;
+                    // KTHREAD_STATE: Ready, Standby and DeferredReady. A thread that waits for I/O,
+                    // a lock or a child process is in Waiting and never counts.
+                    ts.ready = ti.ThreadState == 1 || ti.ThreadState == 3 || ti.ThreadState == 7;
                     ps.threads[ts.tid] = ts;
                 }
                 out[pid] = std::move(ps);
@@ -1736,6 +1741,12 @@ static bool is_restorable_priority_class(DWORD priorityClass) {
         priorityClass == REALTIME_PRIORITY_CLASS;
 }
 
+// The class a throttled compiler gets while it is lifted out of starvation: what it had before the
+// guard throttled it, but never above Normal.
+static DWORD lifted_compiler_class(DWORD originalClass) {
+    return originalClass == BELOW_NORMAL_PRIORITY_CLASS ? BELOW_NORMAL_PRIORITY_CLASS : NORMAL_PRIORITY_CLASS;
+}
+
 // A restart only helps when DWM itself has leaked or wedged. If the stall returns soon after a
 // heal, the load is real and restarting again would only blink the screen, so every further
 // heal waits twice as long as the one before it.
@@ -1841,8 +1852,11 @@ static std::optional<int> recover_owned_state(const std::wstring& journalPath) {
             }
         } else if (kind == 'C') {
             DWORD original = 0;
-            if ((in >> original) && is_restorable_priority_class(original) &&
-                GetPriorityClass(process.get()) == IDLE_PRIORITY_CLASS &&
+            // A compiler lifted at the moment of the crash is back at its original class already,
+            // unless that was above Normal.
+            const DWORD current = GetPriorityClass(process.get());
+            if ((in >> original) && is_restorable_priority_class(original) && current != original &&
+                (current == IDLE_PRIORITY_CLASS || current == lifted_compiler_class(original)) &&
                 SetPriorityClass(process.get(), original)) {
                 reset_power_throttling(process.get());
                 ++restored;
@@ -1965,7 +1979,7 @@ public:
             std::sort(fresh.begin(), fresh.end(), [](const ProcSample* a, const ProcSample* b) {
                 return a->creationTime < b->creationTime;
             });
-            for (const ProcSample* child : fresh) adopt_inherited_state(*child, cur);
+            for (const ProcSample* child : fresh) adopt_inherited_state(*child, prev, cur);
         }
 
         // A pause that could not give every process its cores back keeps trying until it can.
@@ -2013,15 +2027,15 @@ public:
             alivePids.insert(pid);
             for (const auto& [tid, thread] : p2.threads) aliveTids.insert(tid);
             auto it1 = prev.find(pid);
-            if (it1 == prev.end() || it1->second.creationTime != p2.creationTime) continue;
-            const auto& p1 = it1->second;
+            const bool measured = it1 != prev.end() && it1->second.creationTime == p2.creationTime;
+            const auto& p1 = measured ? it1->second : p2;
 
-            double procCorePct = (p2.totalTime100ns - p1.totalTime100ns) / (dtSec * 100000.0);
+            double procCorePct = measured ? (p2.totalTime100ns - p1.totalTime100ns) / (dtSec * 100000.0) : 0.0;
             if (procCorePct < 0.0) procCorePct = 0.0;
             totalCorePct += procCorePct;
             double privMb = p2.privateBytes / (1024.0 * 1024.0);
 
-            if (&p2 == localDwm && dwm_identity(p1) == dwm_identity(p2)) {
+            if (measured && &p2 == localDwm && dwm_identity(p1) == dwm_identity(p2)) {
                 sum.dwmCpuPct = procCorePct;
             }
 
@@ -2033,7 +2047,7 @@ public:
             // ordinary process. 16 and above is the realtime class and MMCSS-managed audio/video
             // work, which is only touched when the user opts in. The app the user is looking at
             // is reported but never demoted.
-            if (cfg_.neutralizeRunawayPrio15 && !isImmune && !isExcluded) {
+            if (measured && cfg_.neutralizeRunawayPrio15 && !isImmune && !isExcluded) {
                 const bool isForeground = (pid == fgPid);
                 for (const auto& [tid, t2] : p2.threads) {
                     auto tit = p1.threads.find(tid);
@@ -2091,8 +2105,8 @@ public:
                     apply_affinity(pid, p2, topo_.interactiveLaneMask, /*isInteractive=*/true);
                     disable_power_throttling(pid, p2);
                 } else if (!isInteractive && !isImmune) {
-                    bool isHeavy = (procCorePct >= cfg_.autoIsolateCpuPct) ||
-                                   (privMb >= cfg_.autoIsolatePrivMb) ||
+                    bool isHeavy = (measured && (procCorePct >= cfg_.autoIsolateCpuPct ||
+                                                privMb >= cfg_.autoIsolatePrivMb)) ||
                                    (cfg_.compilerThrottleProcs.count(p2.lowerName) > 0) ||
                                    (cfg_.lowGpuPrioProcs.count(p2.lowerName) > 0);
                     if (isHeavy) {
@@ -2110,11 +2124,15 @@ public:
 
             // 4. Background Compiler Governor
             if (cfg_.throttleCompilers && cfg_.compilerThrottleProcs.count(p2.lowerName)) {
-                if (p2.basePriority > 4) {
+                // While other work starves the build, a new compiler is throttled by its second scan only.
+                // Frozen in the middle of starting up, it can block every other compiler that starts.
+                const bool wait = !measured && starvedBuildTicks_ > 0;
+                if (p2.basePriority > 4 && !wait && !is_lifted_compiler(pid, p2)) {
                     throttle_compiler(pid, p2);
                 }
             }
         }
+        if (RELIEF_LANE_SHARE > 0 && !cfg_.monitorOnly && !cfg_.paused.load()) relieve_starved_compilers(prev, cur, dtSec);
 
         // Prune exited PIDs/TIDs so caches stay bounded forever
         for (auto it = runawayStreaks_.begin(); it != runawayStreaks_.end(); ) {
@@ -2408,6 +2426,14 @@ public:
 
 private:
     static constexpr int RETIRED_AFFINITY_TICKS = 5;
+    // Experimental builds can isolate inherited-state handling with a zero relief budget.
+#ifndef WCG_RELIEF_PERCENT
+#define WCG_RELIEF_PERCENT 50
+#endif
+    static_assert(WCG_RELIEF_PERCENT >= 0 && WCG_RELIEF_PERCENT <= 100);
+    static constexpr double RELIEF_LANE_SHARE = WCG_RELIEF_PERCENT / 100.0;
+    static constexpr double STARVED_CORE_SHARE = 0.10;  // of one CPU, while it has a thread ready to run
+    static constexpr int RELIEF_TICKS = 3;              // then back to Idle, which shows whether help is still needed
 
     void log_config_warnings_unlocked(const std::vector<std::string>& warnings) {
         // The action log keeps 14 lines, so report the first few and count the rest.
@@ -2468,10 +2494,11 @@ private:
         for (const auto& [pid, owned] : throttledCompilers_) {
             UniqueHandle process(OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid), CloseHandle);
             if (!process || !process_created_at(process.get(), owned.creationTime)) continue;
-            if (GetPriorityClass(process.get()) != IDLE_PRIORITY_CLASS) continue;
+            if (GetPriorityClass(process.get()) != owned.current_class()) continue;
             if (SetPriorityClass(process.get(), owned.originalClass)) reset_power_throttling(process.get());
         }
         throttledCompilers_.clear();
+        starvedBuildTicks_ = 0;
     }
 
     void restore_power_throttling_unlocked() {
@@ -2491,8 +2518,30 @@ private:
         return static_cast<int>(D3DKMT_SCHEDULINGPRIORITYCLASS_NORMAL);
     }
 
+    // The throttled compiler whose Idle class the child inherited, if any. Processes in between
+    // (ninja -> cmd -> cl) only count when they are new as well: an older one has been put back to
+    // normal, so an Idle child of it was started that way on purpose.
+    struct OwnedThrottle;
+    const OwnedThrottle* find_throttled_ancestor(
+        const ProcSample& child, const ProcessSamples& prev, const ProcessSamples& cur) const {
+        const ProcSample* below = &child;
+        for (int depth = 0; depth < 4; ++depth) {
+            const auto above = cur.find(below->parentPid);
+            // A parent younger than its child is a reused PID.
+            if (above == cur.end() || above->second.creationTime > below->creationTime ||
+                &above->second == below) return nullptr;
+            const auto owner = throttledCompilers_.find(above->first);
+            if (owner != throttledCompilers_.end() &&
+                owner->second.creationTime == above->second.creationTime) return &owner->second;
+            const auto before = prev.find(above->first);
+            if (before != prev.end() && before->second.creationTime == above->second.creationTime) return nullptr;
+            below = &above->second;
+        }
+        return nullptr;
+    }
+
     // Called once for each process when it is first seen.
-    void adopt_inherited_state(const ProcSample& child, const ProcessSamples& cur) {
+    void adopt_inherited_state(const ProcSample& child, const ProcessSamples& prev, const ProcessSamples& cur) {
         if (!child.parentPid || child.parentPid == child.pid) return;
         const auto parentAlive = cur.find(child.parentPid);
         const bool exempt = cfg_.excludedProcs.count(child.lowerName) > 0 ||
@@ -2541,20 +2590,25 @@ private:
         }
 
         // Idle priority class handed down by a compiler driver we throttled (cargo run, ninja test, ...).
-        auto throttled = throttledCompilers_.find(child.parentPid);
-        if (throttled != throttledCompilers_.end() && throttled->second.creationTime <= child.creationTime &&
-            parentAlive != cur.end() && parentAlive->second.creationTime == throttled->second.creationTime &&
-            child.basePriority <= 4 && cfg_.compilerThrottleProcs.count(child.lowerName) == 0 &&
-            !accessDeniedPids_.count(child.pid)) {
+        const auto* throttled = child.basePriority <= 4 && !accessDeniedPids_.count(child.pid)
+            ? find_throttled_ancestor(child, prev, cur) : nullptr;
+        if (throttled) {
             UniqueHandle process(open_proc_cached(child.pid, PROCESS_SET_INFORMATION |
                                                   PROCESS_QUERY_LIMITED_INFORMATION), CloseHandle);
             // What the child would have started with: Windows hands down only the Idle and Below
             // Normal classes, every other parent yields a Normal child.
-            const DWORD inherited = throttled->second.originalClass == BELOW_NORMAL_PRIORITY_CLASS
-                ? BELOW_NORMAL_PRIORITY_CLASS : NORMAL_PRIORITY_CLASS;
-            if (process && process_created_at(process.get(), child.creationTime) &&
-                GetPriorityClass(process.get()) == IDLE_PRIORITY_CLASS &&
-                SetPriorityClass(process.get(), inherited)) {
+            const DWORD inherited = lifted_compiler_class(throttled->originalClass);
+            if (!process || !process_created_at(process.get(), child.creationTime) ||
+                GetPriorityClass(process.get()) != IDLE_PRIORITY_CLASS) return;
+            // A compiler stays throttled, and so does a helper of one that inherited its own class
+            // (ninja -> g++ -> cc1plus). Own it, so that starvation relief and Pause reach it too.
+            if (!exempt && (cfg_.compilerThrottleProcs.count(child.lowerName) > 0 ||
+                            throttled->inherited)) {
+                throttledCompilers_[child.pid] = OwnedThrottle{child.creationTime, inherited, /*inherited=*/true};
+                journalDirty_ = true;
+                return;
+            }
+            if (SetPriorityClass(process.get(), inherited)) {
                 reset_power_throttling(process.get());
                 log("GOVERNOR: " + wide_to_utf8(child.name) + " (PID " + std::to_string(child.pid) +
                     ") inherited Idle from a throttled build tool -> restored its priority class");
@@ -2842,16 +2896,86 @@ private:
         const DWORD original = GetPriorityClass(process.get());
         if (!is_restorable_priority_class(original)) return;
         if (!SetPriorityClass(process.get(), IDLE_PRIORITY_CLASS)) return;
-        if (fnSetProcInfo_) {
-            WCG_PROCESS_POWER_THROTTLING_STATE pts{};
-            pts.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
-            pts.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
-            pts.StateMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
-            fnSetProcInfo_(process.get(), ProcessPowerThrottling, &pts, sizeof(pts));
-        }
+        enable_eco_qos(process.get());
         throttledCompilers_[pid] = OwnedThrottle{sample.creationTime, original};
         journalDirty_ = true;
         log("GOVERNOR: Throttled compiler " + wide_to_utf8(sample.name) + " (PID " + std::to_string(pid) + ") -> IDLE+EcoQoS");
+    }
+
+    void enable_eco_qos(HANDLE process) {
+        if (!fnSetProcInfo_) return;
+        WCG_PROCESS_POWER_THROTTLING_STATE pts{};
+        pts.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+        pts.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+        pts.StateMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+        fnSetProcInfo_(process, ProcessPowerThrottling, &pts, sizeof(pts));
+    }
+
+    // Lifted by us and still at the class we gave it. Anything else has been changed by another
+    // tool and goes through throttle_compiler again.
+    bool is_lifted_compiler(uint32_t pid, const ProcSample& sample) const {
+        const auto it = throttledCompilers_.find(pid);
+        return it != throttledCompilers_.end() && it->second.creationTime == sample.creationTime &&
+            it->second.liftTicksLeft > 0 &&
+            sample.basePriority == (it->second.current_class() == NORMAL_PRIORITY_CLASS ? 8 : 6);
+    }
+
+    // An Idle process gets no CPU at all while Normal work fills every CPU, so a throttled build
+    // would never finish. When that happens, a few of its processes at a time get their normal
+    // class back for RELIEF_TICKS ticks. The journal is not touched: its record already holds the
+    // original class, and a lifted process is recovered from the same record.
+    void relieve_starved_compilers(const ProcessSamples& prev, const ProcessSamples& cur, double dtSec) {
+        if (starvedBuildTicks_ > 0) --starvedBuildTicks_;
+        if (throttledCompilers_.empty()) return;
+        struct Starved { uint32_t pid; OwnedThrottle* owned; };
+        std::vector<Starved> starved;
+        double buildCores = 0.0;
+        int lifted = 0;
+        for (auto& [pid, owned] : throttledCompilers_) {
+            const auto p2 = cur.find(pid);
+            if (p2 == cur.end() || p2->second.creationTime != owned.creationTime) continue;
+            if (owned.liftTicksLeft > 0 && --owned.liftTicksLeft == 0) set_compiler_lift(pid, owned, false);
+            const auto p1 = prev.find(pid);
+            if (p1 == prev.end() || p1->second.creationTime != owned.creationTime) continue;
+            const double cores = (p2->second.totalTime100ns - p1->second.totalTime100ns) / (dtSec * 1e7);
+            buildCores += cores;
+            if (owned.liftTicksLeft > 0) { ++lifted; continue; }
+            // Only a process that was at Idle since the last scan can show that Idle starves it, not
+            // one that was throttled or lowered a moment ago.
+            if (p2->second.basePriority <= 4 && cores < STARVED_CORE_SHARE &&
+                std::any_of(p2->second.threads.begin(), p2->second.threads.end(),
+                            [](const auto& thread) { return thread.second.ready; })) {
+                starved.push_back({pid, &owned});
+            }
+        }
+        if (starved.empty()) return;
+
+        const bool confined = cfg_.isolateInteractiveCore && topo_.workloadLaneMask != 0;
+        const int laneCpus = std::popcount(static_cast<uint64_t>(confined ? topo_.workloadLaneMask : topo_.fullMask));
+        const int target = std::max(1, static_cast<int>(std::ceil(laneCpus * RELIEF_LANE_SHARE)));
+        if (buildCores >= target) return; // the build as a whole is moving
+        starvedBuildTicks_ = RELIEF_TICKS + 2; // long enough to reach the lift after this one
+        // Oldest first: a build needs its earliest files, and finishing them frees their slots.
+        std::sort(starved.begin(), starved.end(), [](const Starved& a, const Starved& b) {
+            return a.owned->creationTime < b.owned->creationTime;
+        });
+        for (const auto& s : starved) {
+            if (lifted >= target) break;
+            if (set_compiler_lift(s.pid, *s.owned, true)) ++lifted;
+        }
+    }
+
+    bool set_compiler_lift(uint32_t pid, OwnedThrottle& owned, bool lift) {
+        const DWORD from = lift ? IDLE_PRIORITY_CLASS : lifted_compiler_class(owned.originalClass);
+        const DWORD to = lift ? lifted_compiler_class(owned.originalClass) : IDLE_PRIORITY_CLASS;
+        UniqueHandle process(open_proc_cached(pid, PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION), CloseHandle);
+        if (!process || !process_created_at(process.get(), owned.creationTime) ||
+            GetPriorityClass(process.get()) != from || !SetPriorityClass(process.get(), to)) return false;
+        // EcoQoS alone starves a process as well, so it goes and comes back with the class.
+        if (lift) reset_power_throttling(process.get());
+        else if (!owned.inherited) enable_eco_qos(process.get());
+        owned.liftTicksLeft = lift ? RELIEF_TICKS : 0;
+        return true;
     }
 
     mutable std::mutex mu_;
@@ -2894,6 +3018,12 @@ private:
     struct OwnedThrottle {
         uint64_t creationTime;
         DWORD originalClass;
+        bool inherited = false; // started at Idle by a throttled parent, so it never got EcoQoS
+        int liftTicksLeft = 0;  // above 0 while lifted out of starvation
+
+        DWORD current_class() const {
+            return liftTicksLeft > 0 ? lifted_compiler_class(originalClass) : IDLE_PRIORITY_CLASS;
+        }
     };
     std::unordered_map<uint32_t, int> runawayStreaks_;
     std::unordered_map<uint32_t, OwnedGpuPriority> gpuPrioApplied_;
@@ -2901,6 +3031,7 @@ private:
     std::unordered_map<uint32_t, RetiredAffinity> retiredAffinity_;
     std::unordered_map<uint32_t, OwnedThreadPriority> demotedThreads_;
     std::unordered_map<uint32_t, OwnedThrottle> throttledCompilers_;
+    int starvedBuildTicks_ = 0; // above 0 while a recent scan has found the build starved
     std::unordered_map<uint32_t, uint64_t> powerThrottleDisabledPids_; // pid -> creation time
     std::wstring journalPath_;
     bool journalDirty_ = false;
@@ -4834,6 +4965,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR commandTail, int) {
     std::thread guardThread([&]() {
         auto prevSnap = scanner.snapshot();
         double prevTime = qpc_now_ms();
+        if (WaitForSingleObject(stopWorker.get(), 0) == WAIT_TIMEOUT)
+            engine.step({}, prevSnap, cfg.pollIntervalMs / 1000.0);
         while (WaitForSingleObject(stopWorker.get(), cfg.pollIntervalMs) == WAIT_TIMEOUT) {
             auto curSnap = scanner.snapshot();
             double curTime = qpc_now_ms();
