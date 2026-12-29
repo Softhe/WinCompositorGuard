@@ -2063,7 +2063,7 @@ public:
         const ProcessSamples& prev,
         const ProcessSamples& cur,
         double dtSec,
-        TickSummary* summary = nullptr) {
+        TickSummary* summary = nullptr, bool startup = false) {
 
         std::lock_guard<std::mutex> lk(mu_);
         if (dtSec <= 0.05 || shutdown_pending()) return;
@@ -2148,15 +2148,17 @@ public:
 
         for (const auto& [pid, p2] : cur) {
             auto it1 = prev.find(pid);
-            if (it1 == prev.end() || it1->second.creationTime != p2.creationTime) continue;
-            const auto& p1 = it1->second;
+            // Only the daemon's initial snapshot may apply name rules without CPU history.
+            const bool measured = it1 != prev.end() && it1->second.creationTime == p2.creationTime;
+            if (!measured && !startup) continue;
+            const auto& p1 = measured ? it1->second : p2;
 
             double procCorePct = (p2.totalTime100ns - p1.totalTime100ns) / (dtSec * 100000.0);
             if (procCorePct < 0.0) procCorePct = 0.0;
             totalCorePct += procCorePct;
             double privMb = p2.privateBytes / (1024.0 * 1024.0);
 
-            if (&p2 == localDwm && dwm_identity(p1) == dwm_identity(p2)) {
+            if (measured && &p2 == localDwm && dwm_identity(p1) == dwm_identity(p2)) {
                 summary->dwmCpuPct = procCorePct;
             }
 
@@ -2168,7 +2170,7 @@ public:
             // ordinary process. 16 and above is the realtime class and MMCSS-managed audio/video
             // work, which is only touched when the user opts in. The app the user is looking at
             // is reported but never demoted.
-            if (cfg_.neutralizeRunawayPrio15 && !isImmune && !isExcluded) {
+            if (measured && cfg_.neutralizeRunawayPrio15 && !isImmune && !isExcluded) {
                 const bool isForeground = (pid == fgPid);
                 for (const auto& [tid, t2] : p2.threads) {
                     // Nearly every thread stops here, before any lookup.
@@ -2231,8 +2233,8 @@ public:
                     apply_affinity(pid, p2, topo_.interactiveLaneMask, /*isInteractive=*/true);
                     disable_power_throttling(pid, p2);
                 } else if (!isInteractive && !isImmune) {
-                    bool isHeavy = (procCorePct >= cfg_.autoIsolateCpuPct) ||
-                                   (privMb >= cfg_.autoIsolatePrivMb) ||
+                    bool isHeavy = (measured && (procCorePct >= cfg_.autoIsolateCpuPct ||
+                                                privMb >= cfg_.autoIsolatePrivMb)) ||
                                    (cfg_.compilerThrottleProcs.count(p2.lowerName) > 0) ||
                                    (cfg_.lowGpuPrioProcs.count(p2.lowerName) > 0);
                     if (isHeavy) {
@@ -5087,6 +5089,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR commandTail, int) {
         ProcessSamples prevSnap, curSnap;
         scanner.snapshot_into(prevSnap);
         double prevTime = qpc_now_ms();
+        if (WaitForSingleObject(stopWorker.get(), 0) == WAIT_TIMEOUT)
+            engine.step({}, prevSnap, cfg.pollIntervalMs / 1000.0, nullptr, /*startup=*/true);
         while (WaitForSingleObject(stopWorker.get(), cfg.pollIntervalMs) == WAIT_TIMEOUT) {
             scanner.snapshot_into(curSnap);
             double curTime = qpc_now_ms();
