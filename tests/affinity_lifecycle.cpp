@@ -137,6 +137,7 @@ public:
     AutoHealTest() {
         check(!!shutdown, "create auto-heal shutdown event");
         cfg.autoHealDwm = true;
+        cfg.autoHealMode = AutoHealMode::Immediate;
         cfg.dwmHealSeconds = 0.01;
         engine.use_dwm_test_snapshot(snapshot);
 
@@ -193,9 +194,14 @@ public:
 void test_heal_confirmation() {
     struct Pending : AutoHealTest {
         HWND toast = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
-        Pending() {
+        explicit Pending(int advisoryCase = 0) {
             check(toast != nullptr, "create a stand-in toast window");
-            cfg.autoHealMode = AutoHealMode::Countdown;
+            cfg.autoHealMode = advisoryCase == 1 ? AutoHealMode::Notify : AutoHealMode::Countdown;
+            stats.remoteSession = advisoryCase == 2;
+            if (advisoryCase == 3) {
+                stats.dwmMaxMs = 2500.0;
+                stats.dwmHz = 0.4;
+            }
             engine.set_heal_toast_hwnd(toast);
             observe();
             observe();
@@ -211,6 +217,20 @@ void test_heal_confirmation() {
             check(!engine.pending_heal_info(), "a finished countdown is still pending");
         }
     };
+    for (int scenario : {1, 2, 3}) {
+        Pending test(scenario);
+        check(test.engine.pending_heal_info()->notifyOnly, "an advisory warning started a countdown");
+        test.observe();
+        test.expect_running("an advisory warning restarted the compositor");
+    }
+    for (bool remote : {false, true}) {
+        Pending test;
+        test.engine.request_pending_auto_heal();
+        test.stats.remoteSession = remote;
+        test.stats.dwmMaxMs = remote ? 10.0 : 2500.0;
+        test.observe();
+        test.expect_left_alone("countdown survived an ambiguous display transition");
+    }
     {
         Pending test;
         test.engine.request_pending_auto_heal();
@@ -268,9 +288,22 @@ void test_heal_confirmation() {
 }
 
 void test_observe_dwm() {
+    check(GuardConfig{}.autoHealMode == AutoHealMode::Notify, "automatic restart must be opt-in");
+    check(valid_flush_sample(2500.0) && !valid_flush_sample(3500.0), "slow flush bounds");
+    check(composition_target(60, 240) == 60 && composition_target(0, 60) == 60, "composition target");
     if (!current_interactive_session()) {
         std::cout << "Skipping DWM auto-heal checks in session 0.\n";
         return;
+    }
+    for (int scenario = 0; scenario < 4; ++scenario) {
+        AutoHealTest test;
+        if (scenario == 0) test.cfg.autoHealMode = AutoHealMode::Notify;
+        if (scenario == 1) test.cfg.autoHealMode = AutoHealMode::Countdown;
+        if (scenario == 2) test.stats.remoteSession = true;
+        if (scenario == 3) test.stats.dwmMaxMs = 2500.0;
+        test.observe();
+        test.observe();
+        check(WaitForSingleObject(test.child.handle(), 0) == WAIT_TIMEOUT, "unsafe headless recovery");
     }
     {
         AutoHealTest test;

@@ -1,4 +1,16 @@
-# Softhe fork status — 2026-12-29
+# Combined runtime candidate — 2026-12-29
+
+Softhe main b56b2a6 includes PRs #1 and #3. This candidate combines #4 and #5, preserving startup-only enforcement and indexed snapshots. It excludes #2's experimental scheduling policy. Use this branch for combined review. The earlier standalone drafts overlap it.
+
+New configurations default to notify. Explicit settings remain. Missing notification windows cannot silently bypass a requested toast. A detected remote session or a flush lasting 2 to under 3.5 seconds permits a warning but no unattended restart. A pending automatic countdown is canceled if either condition appears. Mixed displays use the current composition clock, falling back to primary refresh. These choices favor avoiding unintended restarts over attempting an automatic recovery in ambiguous conditions.
+
+Eight build-PC runs with a disposable child measured 12.35 ms median startup protection (11.8–15.4 ms). The prior main baseline was 1015.4 ms. Both priority and affinity were checked. MSVC --once completed in monitor-only mode.
+
+With countdown explicitly enabled, 500 simulated timelines per case yielded zero restarts for the high-CPU mixed-clock case and zero for 0.4 FPS (advisory only). A sustained 67.8/240 Hz stall had a 28.63 s median restart decision. Intermittent stalls still caused 70.4% of timelines to restart. The 30/60 Hz workload without an OS remote-session flag reached 70.8%. It models cadence only. Remote detection and long-wait notification behavior have separate disposable-process regression tests. No real DWM was terminated. The harness substitutes virtual time for the monitor condition-variable sleep and stubs termination. Results are in sim-clock.txt under the local evidence directory.
+
+No gaming-PC access, installed-build validation, new VM test, signing or release. Real remote sessions, display transitions, sustained overhead and actual stall recovery remain unverified.
+
+## Earlier standalone work (historical)
 
 ## Integration
 

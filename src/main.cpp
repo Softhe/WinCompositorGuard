@@ -638,7 +638,7 @@ struct GuardConfig {
     bool monitorOnly = false;
     std::atomic<bool> paused{false};
     bool autoHealDwm = true;
-    AutoHealMode autoHealMode = AutoHealMode::Countdown;
+    AutoHealMode autoHealMode = AutoHealMode::Notify;
     int autoHealCountdownSec = 10;
     bool isolateInteractiveCore = true;
     bool preferECore = false;
@@ -747,7 +747,7 @@ static void write_default_config_if_missing(const std::wstring& path) {
       << "dwm_core_mask = auto\n"
       << "auto_heal_dwm = 1\n"
       << "# auto_heal_mode: countdown (10s toast before heal), notify (toast only), immediate (silent), off\n"
-      << "auto_heal_mode = countdown\n"
+      << "auto_heal_mode = notify\n"
       << "auto_heal_countdown_seconds = 10\n"
       << "dwm_heal_seconds = 12\n"
       << "neutralize_runaway_prio15 = 1\n"
@@ -1428,7 +1428,17 @@ static bool query_output_mpo(IDXGIOutput* out) {
     return mpo;
 }
 
+static double composition_target(double composeHz, uint32_t primaryHz) {
+    // A previous fast frame on a secondary display cannot establish today's target.
+    return composeHz >= 20.0 ? composeHz : static_cast<double>(primaryHz);
+}
+
+static bool valid_flush_sample(double ms) {
+    return ms > 0.05 && ms < 3500.0;
+}
+
 struct CompositorStats {
+    bool remoteSession = false;
     double dwmAvgMs = 0.0;
     double dwmP95Ms = 0.0;
     double dwmMaxMs = 0.0;
@@ -2373,6 +2383,17 @@ public:
         const bool degradedSpin = validClock && ratio < cfg_.dwmDegradedHzRatio &&
             (cpu.hotThreadPct >= cfg_.dwmDegradedCpuThreshold || cpu.totalCpuPct >= cfg_.dwmDegradedCpuThreshold + 10.0);
 
+        // Remote desktops and multi-second waits can reflect transport or display changes.
+        // Never let an existing countdown authorize a restart across that transition.
+        const bool advisory = comp.remoteSession || comp.dwmMaxMs >= 2000.0;
+        if (pendingHeal_ && !pendingHeal_->notifyOnly && advisory) {
+            pendingHeal_.reset();
+            healRequestedMs_ = 0.0;
+            pendingHealthyStreak_ = 0;
+            if (healToastHwnd_) PostMessageW(healToastHwnd_, WM_WCG_CANCEL_HEAL_TOAST, 0, 0);
+            log("AUTO-HEAL: Canceled countdown during remote or slow display observation.");
+            return;
+        }
         if (pendingHeal_.has_value()) {
             if (healRequestedMs_ > 0.0) {
                 // Wait for a probe that began after the toast closed.
@@ -2423,8 +2444,11 @@ public:
         if (triggerSevere || triggerDegraded) {
             dwmStall_.reset();
             dwmDegraded_.reset();
-            if (healToastHwnd_ && (cfg_.autoHealMode == AutoHealMode::Countdown ||
-                                   cfg_.autoHealMode == AutoHealMode::Notify)) {
+            if (advisory || cfg_.autoHealMode != AutoHealMode::Immediate) {
+                if (!healToastHwnd_) {
+                    log("AUTO-HEAL: No notification window available. Leaving DWM running.");
+                    return;
+                }
                 pendingTarget_ = cpu.hotThread.process;
                 healRequestedMs_ = 0.0;
                 pendingHeal_ = PendingHealInfo{
@@ -2432,7 +2456,7 @@ public:
                     refHz,
                     std::max(cpu.hotThreadPct, cpu.totalCpuPct),
                     triggerSevere,
-                    cfg_.autoHealMode == AutoHealMode::Notify,
+                    advisory || cfg_.autoHealMode == AutoHealMode::Notify,
                     cfg_.autoHealCountdownSec,
                     false
                 };
@@ -3222,12 +3246,9 @@ private:
         DisplayTopology disp{};
         DisplayFingerprint dispSeen{};
         double dispReadMs = 0.0;
-        bool observedFastDwmClock = false;
         const auto readDisplays = [&] {
-            const std::wstring fastest = std::move(disp.maxHzDeviceName);
             disp = probe_active_displays();
             dispReadMs = qpc_now_ms();
-            if (disp.maxHzDeviceName != fastest) observedFastDwmClock = false;
         };
 
         DwmThreadReader dwmReader;
@@ -3266,7 +3287,7 @@ private:
                 double t0 = qpc_now_ms();
                 HRESULT hr = DwmFlush();
                 double dt = qpc_now_ms() - t0;
-                if (SUCCEEDED(hr) && dt > 0.05 && dt < 2000.0) {
+                if (SUCCEEDED(hr) && valid_flush_sample(dt)) {
                     if (++frames == 1) firstMs = dt;
                     flushMs += dt;
                     longestMs = std::max(longestMs, dt);
@@ -3315,20 +3336,8 @@ private:
                 st.dwmP95Ms = dwmSamples[p95];
             }
 
-            // Determine the true DWM composition clock target so mixed-Hz multi-monitor setups
-            // (e.g. 60Hz primary + 240Hz secondary) never false-alarm when DwmFlush() ticks at
-            // the primary monitor's cadence, while still catching stalls at 240Hz if DWM ticks at 240Hz.
-            if (st.valid && disp.maxHz > disp.primaryHz && st.dwmHz > disp.primaryHz * 1.15) {
-                observedFastDwmClock = true;
-            }
-            if (composeHz >= 20.0) {
-                st.dwmTargetHz = composeHz;
-                if (observedFastDwmClock && disp.maxHz > st.dwmTargetHz * 1.15) {
-                    st.dwmTargetHz = static_cast<double>(disp.maxHz);
-                }
-            } else {
-                st.dwmTargetHz = static_cast<double>(observedFastDwmClock ? disp.maxHz : disp.primaryHz);
-            }
+            st.dwmTargetHz = composition_target(composeHz, disp.primaryHz);
+            st.remoteSession = GetSystemMetrics(SM_REMOTESESSION) != 0;
 
             // The tray needs the display's own VBlank rate only when nothing else gives a target clock.
             if (detailed || (st.dwmTargetHz <= 30.0 && st.primaryDisplayHz <= 30)) {
