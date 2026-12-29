@@ -1,8 +1,9 @@
-// config.ini handling (unusable values keep their defaults and are reported, never applied)
-// and removal of the installed files.
+// config.ini handling (unusable values keep their defaults and are reported, never applied),
+// uninstall, console dashboard and update check deadlines.
 #include <cstdlib>
 
 #include "../src/main.cpp"
+#include <winsock2.h>
 
 namespace {
 
@@ -134,13 +135,215 @@ void test_uninstall_removes_install_dir() {
     RemoveDirectoryW(dir.c_str());
 }
 
+std::string dashboard_text(const CompositorStats& comp, bool cpuMeasured) {
+    GuardConfig cfg{};
+    cfg.monitorOnly = true;
+    const CpuTopology topo{};
+    StabilityEngine engine(cfg, topo, false);
+    std::ostringstream text;
+    auto* const console = std::cout.rdbuf(text.rdbuf());
+    print_dashboard(cfg, topo, false, false, comp, TickSummary{}, engine, /*clearScreen=*/false, cpuMeasured);
+    std::cout.rdbuf(console);
+    return text.str();
+}
+
+void test_dashboard_before_first_measurement() {
+    const auto has = [](const std::string& text, const char* part) { return text.find(part) != std::string::npos; };
+    const auto early = dashboard_text({}, false);
+    check(has(early, "System Load  : measuring...") && has(early, "MPO Overlays: measuring...") &&
+          has(early, "DwmFlush()      : measuring...") && has(early, "dwm.exe         : measuring..."),
+          "the first frame must say what is still being measured");
+    check(!has(early, "0.0%") && !has(early, "PID 0") && !has(early, "(none)") && !has(early, "DISABLED"),
+          "the first frame must not show figures nobody measured");
+
+    CompositorStats comp{};
+    comp.valid = true;
+    comp.dwmHz = comp.dwmTargetHz = 60.0;
+    const auto full = dashboard_text(comp, true);
+    check(!has(full, "measuring...") && has(full, "0.0% total CPU") && has(full, "[HEALTHY]") && has(full, "(none)"),
+          "a measured frame must show every figure");
+}
+
+void test_dashboard_interval() {
+    int probes = 0;
+    int draws = 0;
+    bool drawn = false;
+    const auto draw = [&](const CompositorStats& comp) {
+        check(comp.valid, "drew a probe that is not valid");
+        ++draws;
+    };
+    const auto never = [&] { return CompositorStats{}; };
+    const auto third = [&] {
+        CompositorStats comp{};
+        comp.valid = ++probes >= 3;
+        return comp;
+    };
+    double start = qpc_now_ms();
+    wait_dashboard_interval(50, drawn, never, draw);
+    check(!drawn && draws == 0 && qpc_now_ms() - start >= 50.0, "without a probe the interval passes unchanged");
+
+    start = qpc_now_ms();
+    wait_dashboard_interval(2000, drawn, third, draw);
+    check(drawn && draws == 1 && probes == 3, "the first valid probe is drawn once, as soon as it arrives");
+    check(qpc_now_ms() - start >= 2000.0, "the early frame must not shorten the CPU measurement");
+
+    start = qpc_now_ms();
+    wait_dashboard_interval(50, drawn, third, draw);
+    check(draws == 1 && probes == 3 && qpc_now_ms() - start >= 50.0, "later intervals draw nothing extra");
+}
+
+// Runs in a child with its own hidden console, because the test's output is usually redirected.
+int console_child() {
+    attach_or_alloc_console(false);
+    UniqueHandle screen(CreateFileW(L"CONOUT$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                    nullptr, OPEN_EXISTING, 0, nullptr), CloseHandle);
+    const auto column = [&] {
+        CONSOLE_SCREEN_BUFFER_INFO info{};
+        return GetConsoleScreenBufferInfo(screen.get(), &info) ? static_cast<int>(info.dwCursorPosition.X) : -1;
+    };
+    const auto line = [&] {
+        CONSOLE_SCREEN_BUFFER_INFO info{};
+        char text[16]{};
+        DWORD read = 0;
+        if (GetConsoleScreenBufferInfo(screen.get(), &info)) {
+            ReadConsoleOutputCharacterA(screen.get(), text, 5, COORD{0, info.dwCursorPosition.Y}, &read);
+        }
+        return std::string(text);
+    };
+    if (column() != 0) return 10;
+    std::cout << "ab" << 1;
+    if (column() != 0) return 11; // written piece by piece
+    std::cerr << "zz";
+    if (line() != "ab1zz") return 12; // lost, or behind the error text
+    std::cout << '\n';
+    for (int i = 0; i < 2000; ++i) std::cout << "a frame larger than the output buffer .........\n";
+    std::cout << "end" << 42;
+    std::cout.flush();
+    if (line() != "end42") return 13;
+    return 0;
+}
+
+void test_console_output_is_buffered() {
+    std::wstring command = L"\"" + get_self_exe_path() + L"\" --console-child";
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION child{};
+    check(CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr,
+                         &startup, &child) != FALSE, "start the console child");
+    CloseHandle(child.hThread);
+    UniqueHandle process(child.hProcess, CloseHandle);
+    if (WaitForSingleObject(process.get(), 15000) != WAIT_OBJECT_0) {
+        TerminateProcess(process.get(), 1);
+        check(false, "the console child timed out");
+    }
+    DWORD code = 1;
+    GetExitCodeProcess(process.get(), &code);
+    if (code != 0) std::cerr << "console child exit code " << code << '\n';
+    check(code == 0, "console output must be buffered, complete and in order");
+}
+
+// A one-connection web server on the loopback address. It sends `reply`, then one byte every 50 ms
+// if `trickle` is set, and otherwise goes silent (or hangs up) until the client disconnects.
+class LocalServer {
+public:
+    LocalServer(std::string reply, bool trickle, bool hangUp) {
+        listener_ = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        int size = sizeof(address);
+        check(listener_ != INVALID_SOCKET &&
+              bind(listener_, reinterpret_cast<sockaddr*>(&address), size) == 0 && listen(listener_, 1) == 0 &&
+              getsockname(listener_, reinterpret_cast<sockaddr*>(&address), &size) == 0, "start a local web server");
+        port = ntohs(address.sin_port);
+        thread_ = std::thread([this, reply, trickle, hangUp]() {
+            const SOCKET client = accept(listener_, nullptr, nullptr);
+            if (client == INVALID_SOCKET) return;
+            char request[4096];
+            recv(client, request, sizeof(request), 0);
+            send(client, reply.data(), static_cast<int>(reply.size()), 0);
+            if (hangUp) shutdown(client, SD_SEND);
+            const DWORD wait = trickle ? 50 : 15000;
+            setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&wait), sizeof(wait));
+            for (int i = 0; i < 300; ++i) {
+                if (recv(client, request, sizeof(request), 0) != SOCKET_ERROR || WSAGetLastError() != WSAETIMEDOUT) {
+                    clientLeft = true;
+                    break;
+                }
+                if (!trickle) break;
+                send(client, "x", 1, 0);
+            }
+            closesocket(client);
+        });
+    }
+    ~LocalServer() {
+        closesocket(listener_);
+        join();
+    }
+    void join() { if (thread_.joinable()) thread_.join(); }
+
+    INTERNET_PORT port = 0;
+    std::atomic<bool> clientLeft{false};
+
+private:
+    SOCKET listener_ = INVALID_SOCKET;
+    std::thread thread_;
+};
+
+// However a server misbehaves, the update check ends on time, closes its connection, and keeps what arrived.
+void test_update_check_deadline() {
+    WSADATA winsock{};
+    check(WSAStartup(MAKEWORD(2, 2), &winsock) == 0, "start Winsock");
+    const std::string headers = "HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n";
+    const std::string tag = "{\"tag_name\":\"v9.8.7\",";
+    const struct {
+        const char* name;
+        std::string reply;
+        bool trickle, hangUp, timesOut, gotTag;
+    } cases[] = {
+        {"complete answer", "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: " + std::to_string(tag.size()) + "\r\n\r\n" + tag,
+         false, false, false, true},
+        {"silent server", "", false, false, true, false},
+        {"trickling headers", "HTTP/1.1 200 OK\r\nX-Pad: ", true, false, true, false},
+        {"trickling body without a tag", headers + "{", true, false, true, false},
+        {"trickling body after the tag", headers + tag, true, false, true, true},
+        {"stalled after the tag", headers + tag, false, false, true, true},
+        {"dropped after the tag", headers + tag, false, true, false, true},
+        {"rate limited", "HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 2\r\n\r\nno", false, false, false, false},
+    };
+    for (const auto& c : cases) {
+        std::cout << "update check: " << c.name << std::endl;
+        LocalServer server(c.reply, c.trickle, c.hangUp);
+        // Only the cases that must run out of time get a short limit, so a slow machine cannot fail the others.
+        const DWORD limitMs = c.timesOut ? (c.gotTag ? 3000 : 1000) : 15000;
+        std::string body;
+        const ULONGLONG start = GetTickCount64();
+        http_get(L"127.0.0.1", server.port, L"/", /*secure=*/false, limitMs, body);
+        const ULONGLONG elapsed = GetTickCount64() - start;
+        check(extract_json_string(body, "tag_name") == (c.gotTag ? "v9.8.7" : ""), "wrong release tag");
+        check(elapsed < limitMs + 5000, "the update check outlived its time limit");
+        check(!c.timesOut || elapsed + 100 >= limitMs, "the update check gave up early");
+        server.join();
+        check(server.clientLeft.load(), "the update check left its connection open");
+    }
+
+    std::string body;
+    check(!http_get_text(L"http://127.0.0.1/", body) && body.empty(), "the update check must refuse plain http");
+    WSACleanup();
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--console-child") == 0) return console_child();
     test_valid_values();
     test_defaults();
     test_rejected_values();
     test_uninstall_removes_install_dir();
-    std::cout << "Config and uninstall checks passed.\n";
+    test_dashboard_before_first_measurement();
+    test_dashboard_interval();
+    test_console_output_is_buffered();
+    test_update_check_deadline();
+    std::cout << "Config, uninstall, console and update deadline checks passed.\n";
     return 0;
 }

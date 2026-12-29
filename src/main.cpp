@@ -1637,6 +1637,10 @@ static DwmCpu sample_dwm_cpu(const ProcSample* before, const ProcSample* after, 
 // and scheduling overhead, while discarding evidence across longer gaps.
 constexpr double DWM_MAX_OBSERVATION_AGE_MS = 4000.0;
 
+// How long after the countdown (or Heal Now) the confirming probe may start. The probe that is
+// running at that moment does not count, and a badly stalled DWM stretches every probe.
+constexpr double HEAL_CONFIRM_WINDOW_MS = 10000.0;
+
 class DwmStall {
 public:
     bool observe(const DwmThread& thread, bool unhealthy, double startMs, double endMs,
@@ -2176,22 +2180,11 @@ public:
         return pendingHeal_;
     }
 
-    DwmRestart confirm_pending_auto_heal() {
+    // The countdown ran out or the user chose Heal Now. The restart itself waits for observe_dwm()
+    // to see one more bad probe, so a DWM that has recovered in the meantime is left alone.
+    void request_pending_auto_heal(double requestedMs = qpc_now_ms()) {
         std::lock_guard<std::mutex> lk(mu_);
-        pendingHeal_.reset();
-        pendingHealthyStreak_ = 0;
-        dwmStall_.reset();
-        dwmDegraded_.reset();
-        if (!elevated_ || cfg_.monitorOnly || cfg_.paused.load() || shutdown_pending()) {
-            return DwmRestart::Failed;
-        }
-        const auto result = restart_dwm_unlocked();
-        if (result == DwmRestart::Restarted) {
-            begin_heal_cooldown_unlocked();
-        } else {
-            observeDwmAfterMs_ = qpc_now_ms();
-        }
-        return result;
+        if (pendingHeal_) healRequestedMs_ = requestedMs;
     }
 
     void cancel_pending_auto_heal() {
@@ -2230,6 +2223,29 @@ public:
             (cpu.hotThreadPct >= cfg_.dwmDegradedCpuThreshold || cpu.totalCpuPct >= cfg_.dwmDegradedCpuThreshold + 10.0);
 
         if (pendingHeal_.has_value()) {
+            if (healRequestedMs_ > 0.0) {
+                // Wait for a probe that began after the toast closed.
+                if (startMs < healRequestedMs_) return;
+                const bool unhealthy = severeStall || degradedSpin;
+                const bool confirmed = unhealthy && startMs - healRequestedMs_ <= HEAL_CONFIRM_WINDOW_MS &&
+                    endMs > startMs && endMs - startMs <= DWM_MAX_OBSERVATION_AGE_MS &&
+                    qpc_now_ms() - endMs <= DWM_MAX_OBSERVATION_AGE_MS &&
+                    cpu.hotThread.tid && pendingTarget_ == cpu.hotThread.process;
+                if (!confirmed) {
+                    log(unhealthy ? "AUTO-HEAL: Could not confirm the stall in time -> no restart, still watching."
+                                  : "AUTO-HEAL: DWM recovered before the restart -> left it running.");
+                }
+                pendingHeal_.reset();
+                pendingHealthyStreak_ = 0;
+                healRequestedMs_ = 0.0;
+                dwmStall_.reset();
+                dwmDegraded_.reset();
+                if (confirmed && restart_dwm_unlocked(&cpu.hotThread, endMs) == DwmRestart::Restarted)
+                    begin_heal_cooldown_unlocked();
+                else
+                    observeDwmAfterMs_ = qpc_now_ms();
+                return;
+            }
             if (!severeStall && !degradedSpin) {
                 if (++pendingHealthyStreak_ >= 2) {
                     pendingHeal_.reset();
@@ -2258,6 +2274,8 @@ public:
             dwmDegraded_.reset();
             if (healToastHwnd_ && (cfg_.autoHealMode == AutoHealMode::Countdown ||
                                    cfg_.autoHealMode == AutoHealMode::Notify)) {
+                pendingTarget_ = cpu.hotThread.process;
+                healRequestedMs_ = 0.0;
                 pendingHeal_ = PendingHealInfo{
                     comp.dwmHz,
                     refHz,
@@ -2546,7 +2564,6 @@ private:
 
     void write_journal_unlocked() {
         if (!journalDirty_) return;
-        journalDirty_ = false;
         if (journalPath_.empty()) return;
         // The file exists for as long as the daemon runs, even with nothing owned: its presence
         // after an unclean exit is what tells the next start that recovery is complete.
@@ -2574,8 +2591,16 @@ private:
             std::ofstream f{std::filesystem::path(temp), std::ios::binary | std::ios::trunc};
             if (!f) return;
             f << out.str();
+            f.close();
+            if (!f) {
+                DeleteFileW(temp.c_str());
+                return;
+            }
         }
-        if (!MoveFileExW(temp.c_str(), journalPath_.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        // Keep ownership dirty until a complete replacement succeeds. The next scan retries.
+        if (MoveFileExW(temp.c_str(), journalPath_.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            journalDirty_ = false;
+        } else {
             DeleteFileW(temp.c_str());
         }
     }
@@ -2889,6 +2914,8 @@ private:
     DwmStall dwmDegraded_;
     HWND healToastHwnd_ = nullptr;
     std::optional<PendingHealInfo> pendingHeal_;
+    DwmProcess pendingTarget_{};
+    double healRequestedMs_ = 0.0;
     int pendingHealthyStreak_ = 0;
     double observeDwmAfterMs_ = 0.0;
     bool userPaused_ = false;
@@ -3125,6 +3152,104 @@ private:
 // downloads or executes remote binaries)
 // ---------------------------------------------------------------------------
 
+// One asynchronous GET. WinHTTP may still call back after the request handle has been closed, so the
+// request keeps itself alive until HANDLE_CLOSING, which is documented as the last callback.
+struct HttpGet {
+    UniqueHandle completed{CreateEventW(nullptr, FALSE, FALSE, nullptr), CloseHandle};
+    std::atomic<bool> succeeded{false};
+    std::atomic<DWORD> available{0};
+    std::vector<char> chunk = std::vector<char>(8192);
+    std::shared_ptr<HttpGet> self;
+
+    static void CALLBACK on_status(HINTERNET, DWORD_PTR context, DWORD status, LPVOID info, DWORD length) {
+        auto* get = reinterpret_cast<HttpGet*>(context);
+        if (!get) return;
+        switch (status) {
+        case WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING: {
+            const auto last = std::move(get->self);
+            return;
+        }
+        case WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE:
+            get->available = *static_cast<DWORD*>(info);
+            break;
+        case WINHTTP_CALLBACK_STATUS_READ_COMPLETE:
+            get->available = length;
+            break;
+        case WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE:
+        case WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE:
+        case WINHTTP_CALLBACK_STATUS_REQUEST_ERROR:
+            break;
+        default:
+            return;
+        }
+        get->succeeded = status != WINHTTP_CALLBACK_STATUS_REQUEST_ERROR;
+        SetEvent(get->completed.get());
+    }
+};
+
+// Fetches one page within `deadlineMs`, which covers the whole request: name lookup, connection, TLS,
+// headers and body. Closing the request handle cancels whatever is still in flight. A body that was
+// cut short still counts, because the release tag comes early in it.
+static bool http_get(const wchar_t* host, INTERNET_PORT port, const wchar_t* path, bool secure,
+                     DWORD deadlineMs, std::string& outStr) {
+    const ULONGLONG deadline = GetTickCount64() + deadlineMs;
+    const auto get = std::make_shared<HttpGet>();
+    if (!get->completed) return false;
+    const auto finished = [&](BOOL started) {
+        if (!started) return false;
+        const ULONGLONG now = GetTickCount64();
+        return now < deadline &&
+               WaitForSingleObject(get->completed.get(), static_cast<DWORD>(deadline - now)) == WAIT_OBJECT_0 &&
+               get->succeeded.load();
+    };
+
+    HINTERNET hSess = WinHttpOpen(L"WinCompositorGuard/1.1",
+                                  WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                  WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC);
+    if (!hSess) return false;
+
+    bool ok = false;
+    HINTERNET hConn = WinHttpConnect(hSess, host, port, 0);
+    if (hConn) {
+        HINTERNET hReq = WinHttpOpenRequest(hConn, L"GET", path, nullptr,
+                                            WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                            secure ? WINHTTP_FLAG_SECURE : 0);
+        if (hReq) {
+            DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+            WinHttpSetOption(hReq, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
+
+            DWORD_PTR context = reinterpret_cast<DWORD_PTR>(get.get());
+            if (WinHttpSetOption(hReq, WINHTTP_OPTION_CONTEXT_VALUE, &context, sizeof(context)) &&
+                WinHttpSetStatusCallback(hReq, HttpGet::on_status,
+                                         WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS | WINHTTP_CALLBACK_FLAG_HANDLES,
+                                         0) != WINHTTP_INVALID_STATUS_CALLBACK) {
+                get->self = get;
+                if (finished(WinHttpSendRequest(hReq, L"Accept: application/vnd.github+json\r\n", (DWORD)-1,
+                                                WINHTTP_NO_REQUEST_DATA, 0, 0, context)) &&
+                    finished(WinHttpReceiveResponse(hReq, nullptr))) {
+                    DWORD status = 0, statusSz = sizeof(status);
+                    WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                        WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSz, WINHTTP_NO_HEADER_INDEX);
+                    if (status == 200) {
+                        while (outStr.size() <= 512 * 1024) {
+                            if (!finished(WinHttpQueryDataAvailable(hReq, nullptr)) || get->available == 0) break;
+                            const DWORD toRead = std::min<DWORD>(get->available, (DWORD)get->chunk.size());
+                            if (!finished(WinHttpReadData(hReq, get->chunk.data(), toRead, nullptr)) ||
+                                get->available == 0) break;
+                            outStr.append(get->chunk.data(), get->available);
+                        }
+                        ok = !outStr.empty();
+                    }
+                }
+            }
+            WinHttpCloseHandle(hReq);
+        }
+        WinHttpCloseHandle(hConn);
+    }
+    WinHttpCloseHandle(hSess);
+    return ok;
+}
+
 static bool http_get_text(const std::wstring& url, std::string& outStr) {
     URL_COMPONENTSW uc{};
     uc.dwStructSize = sizeof(uc);
@@ -3136,50 +3261,7 @@ static bool http_get_text(const std::wstring& url, std::string& outStr) {
     uc.dwUrlPathLength = 2048;
     if (!WinHttpCrackUrl(url.c_str(), 0, 0, &uc)) return false;
     if (uc.nScheme != INTERNET_SCHEME_HTTPS) return false;
-
-    HINTERNET hSess = WinHttpOpen(L"WinCompositorGuard/1.1",
-                                  WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                                  WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!hSess) return false;
-
-    bool ok = false;
-    HINTERNET hConn = WinHttpConnect(hSess, host, uc.nPort, 0);
-    if (hConn) {
-        HINTERNET hReq = WinHttpOpenRequest(hConn, L"GET", path, nullptr,
-                                            WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
-        if (hReq) {
-            DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
-            WinHttpSetOption(hReq, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
-            DWORD timeout = 15000;
-            WinHttpSetOption(hReq, WINHTTP_OPTION_CONNECT_TIMEOUT, &timeout, sizeof(timeout));
-            WinHttpSetOption(hReq, WINHTTP_OPTION_RECEIVE_TIMEOUT, &timeout, sizeof(timeout));
-
-            if (WinHttpSendRequest(hReq, L"Accept: application/vnd.github+json\r\n", (DWORD)-1,
-                                   WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
-                WinHttpReceiveResponse(hReq, nullptr)) {
-                DWORD status = 0, statusSz = sizeof(status);
-                WinHttpQueryHeaders(hReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                                    WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSz, WINHTTP_NO_HEADER_INDEX);
-                if (status == 200) {
-                    std::vector<char> chunk(8192);
-                    while (true) {
-                        DWORD avail = 0;
-                        if (!WinHttpQueryDataAvailable(hReq, &avail) || avail == 0) break;
-                        DWORD toRead = std::min<DWORD>(avail, (DWORD)chunk.size());
-                        DWORD read = 0;
-                        if (!WinHttpReadData(hReq, chunk.data(), toRead, &read) || read == 0) break;
-                        outStr.append(chunk.data(), read);
-                        if (outStr.size() > 512 * 1024) break;
-                    }
-                    ok = !outStr.empty();
-                }
-            }
-            WinHttpCloseHandle(hReq);
-        }
-        WinHttpCloseHandle(hConn);
-    }
-    WinHttpCloseHandle(hSess);
-    return ok;
+    return http_get(host, uc.nPort, path, /*secure=*/true, /*deadlineMs=*/10000, outStr);
 }
 
 static bool parse_semver(const std::string& s, int& maj, int& min, int& pat) {
@@ -3466,7 +3548,11 @@ static void attach_or_alloc_console(bool allowAlloc) {
     if (!AttachConsole(ATTACH_PARENT_PROCESS) && GetLastError() != ERROR_ACCESS_DENIED &&
         (!allowAlloc || !AllocConsole())) return;
     FILE* dummy = nullptr;
-    if (!stdoutRedirected) freopen_s(&dummy, "CONOUT$", "w", stdout);
+    if (!stdoutRedirected && freopen_s(&dummy, "CONOUT$", "w", stdout) == 0) {
+        // The CRT leaves a console stream unbuffered: every << becomes its own console write and
+        // half-drawn dashboard frames show. Buffered output appears on flush, on exit, or before std::cerr.
+        setvbuf(stdout, nullptr, _IOFBF, 65536);
+    }
     if (!stderrRedirected) freopen_s(&dummy, "CONOUT$", "w", stderr);
     enable_vt_console();
 }
@@ -3479,7 +3565,8 @@ static void print_dashboard(
     const CompositorStats& comp,
     const TickSummary& sum,
     const StabilityEngine& engine,
-    bool clearScreen) {
+    bool clearScreen,
+    bool cpuMeasured = true) {
 
     if (clearScreen) std::cout << "\x1b[2J\x1b[H";
     std::cout << "==============================================================================\n";
@@ -3510,13 +3597,17 @@ static void print_dashboard(
               << "  |  Workload: 0x" << topo.workloadLaneMask << std::dec << "\n";
 
     std::string mpoStr;
-    if (comp.totalOutputs > 1) {
+    if (!comp.valid && comp.totalOutputs == 0) {
+        mpoStr = "measuring...";
+    } else if (comp.totalOutputs > 1) {
         mpoStr = std::to_string(comp.mpoOutputs) + "/" + std::to_string(comp.totalOutputs) + " displays";
     } else {
         mpoStr = comp.mpoSupported ? "ENABLED" : "DISABLED (DWM Full Composite)";
     }
-    std::cout << "  System Load  : " << std::fixed << std::setprecision(1) << sum.totalCpuPct
-              << "% total CPU  |  MPO Overlays: " << mpoStr
+    std::cout << "  System Load  : " << std::fixed << std::setprecision(1);
+    if (cpuMeasured) std::cout << sum.totalCpuPct << "% total CPU";
+    else std::cout << "measuring...";
+    std::cout << "  |  MPO Overlays: " << mpoStr
               << "  |  MMCSS Resp: " << read_mmcss_responsiveness() << "%\n";
     if (comp.activeDisplays > 1) {
         std::cout << "  Displays     : " << comp.activeDisplays << " active (primary "
@@ -3544,12 +3635,17 @@ static void print_dashboard(
     } else {
         std::cout << "    DwmFlush()      : measuring...\n";
     }
-    std::cout << "    dwm.exe (PID " << sum.dwmPid << ") : Total=" << std::setprecision(1) << sum.dwmCpuPct
-              << "% core  |  Hot TID " << sum.dwmHotTid << "=" << sum.dwmHotTidCpuPct
-              << "% core  |  Private=" << sum.dwmPrivMb << " MB\n";
+    if (cpuMeasured) {
+        std::cout << "    dwm.exe (PID " << sum.dwmPid << ") : Total=" << std::setprecision(1) << sum.dwmCpuPct
+                  << "% core  |  Hot TID " << sum.dwmHotTid << "=" << sum.dwmHotTidCpuPct
+                  << "% core  |  Private=" << sum.dwmPrivMb << " MB\n";
+    } else {
+        std::cout << "    dwm.exe         : measuring...\n";
+    }
 
     std::cout << "\n  [RUNAWAY TIME-CRITICAL THREADS]\n";
-    if (sum.hotRunaways.empty()) std::cout << "    (none)\n";
+    if (!cpuMeasured) std::cout << "    measuring...\n";
+    else if (sum.hotRunaways.empty()) std::cout << "    (none)\n";
     else for (const auto& r : sum.hotRunaways) std::cout << "    ! " << r << "\n";
 
     std::cout << "\n  [ACTIVE PROTECTIONS]\n";
@@ -3566,6 +3662,22 @@ static void print_dashboard(
     }
     std::cout << "------------------------------------------------------------------------------\n";
     std::cout.flush();
+}
+
+// Waits one dashboard interval. Until a valid compositor probe has been drawn, also draws one as
+// soon as it arrives instead of leaving "measuring..." up for the rest of the interval.
+template <typename Probe, typename Draw>
+static void wait_dashboard_interval(int intervalMs, bool& probeDrawn, Probe probe, Draw draw) {
+    const double due = qpc_now_ms() + intervalMs;
+    while (!probeDrawn && qpc_now_ms() + 10.0 < due) {
+        Sleep(10);
+        const CompositorStats comp = probe();
+        if (!comp.valid) continue;
+        draw(comp);
+        probeDrawn = true;
+    }
+    const double left = due - qpc_now_ms();
+    if (left > 0.0) Sleep(static_cast<DWORD>(std::ceil(left)));
 }
 
 // ---------------------------------------------------------------------------
@@ -3717,7 +3829,7 @@ private:
             if (r == Result::Canceled) {
                 engine_->cancel_pending_auto_heal();
             } else if (r == Result::HealNow || r == Result::TimedOut) {
-                engine_->confirm_pending_auto_heal();
+                engine_->request_pending_auto_heal();
             }
         }
         if (quitOnClose_) PostQuitMessage(0);
@@ -3997,12 +4109,104 @@ private:
 // Tray Application Context
 // ---------------------------------------------------------------------------
 
+constexpr DWORD TRAY_EXIT_WAIT_MS = 2000;
+
+// Shell_NotifyIcon waits for Explorer: 35 s when it hangs. One worker therefore makes every call,
+// so the tray thread keeps answering Pause, Exit and setup. Only the newest icon state is sent.
+class TrayNotifier {
+public:
+    void update(const NOTIFYICONDATAW& icon) {
+        {
+            std::lock_guard<std::mutex> lk(state_->mu);
+            state_->icon = icon;
+            state_->dirty = true;
+        }
+        state_->wake.notify_all();
+        if (!started_) {
+            // Detached: a call Explorer never answers must not hold up exit. The worker shares
+            // ownership of the state, so it can outlive this object.
+            std::thread(run, state_).detach();
+            started_ = true;
+        }
+    }
+
+    // Shown once the icon is in the tray.
+    void balloon(const NOTIFYICONDATAW& notice) {
+        {
+            std::lock_guard<std::mutex> lk(state_->mu);
+            state_->notice = notice;
+        }
+        state_->wake.notify_all();
+    }
+
+    // Removes the icon. False means that Explorer did not answer in time: a call may still be
+    // using the icons and the window, so the caller must leave them for process exit.
+    bool stop(DWORD waitMs) {
+        if (!started_) return true;
+        std::unique_lock<std::mutex> lk(state_->mu);
+        state_->stopping = true;
+        state_->wake.notify_all();
+        return state_->wake.wait_for(lk, std::chrono::milliseconds(waitMs), [this] { return state_->done; });
+    }
+
+private:
+    struct State {
+        std::mutex mu;
+        std::condition_variable wake;
+        NOTIFYICONDATAW icon{};
+        std::optional<NOTIFYICONDATAW> notice;
+        bool dirty = false;
+        bool stopping = false;
+        bool done = false;
+    };
+
+    static void run(std::shared_ptr<State> state) {
+        State& s = *state;
+        std::unique_lock<std::mutex> lk(s.mu);
+        const auto notify = [&lk](DWORD message, NOTIFYICONDATAW data) {
+            lk.unlock();
+            const bool ok = Shell_NotifyIconW(message, &data);
+            lk.lock();
+            return ok;
+        };
+        bool shown = false;
+        for (int failures = 0;;) {
+            const auto work = [&] { return s.stopping || s.dirty || (shown && s.notice); };
+            if (shown) s.wake.wait(lk, work);
+            else s.wake.wait_for(lk, std::chrono::milliseconds(failures < 10 ? 400 : 2000), work);
+
+            if (s.stopping) {
+                notify(NIM_DELETE, s.icon);
+                s.done = true;
+                s.wake.notify_all();
+                return;
+            }
+            if (s.dirty || !shown) {
+                s.dirty = false;
+                const NOTIFYICONDATAW icon = s.icon;
+                // A new or restarted taskbar does not know the icon yet, so it refuses the change.
+                shown = notify(NIM_MODIFY, icon) || (!s.stopping && notify(NIM_ADD, icon));
+                failures = shown ? 0 : failures + 1;
+            }
+            if (shown && s.notice && !s.stopping) {
+                const NOTIFYICONDATAW notice = *s.notice;
+                s.notice.reset();
+                notify(NIM_MODIFY, notice);
+            }
+        }
+    }
+
+    std::shared_ptr<State> state_ = std::make_shared<State>();
+    bool started_ = false;
+};
+
 struct TrayContext {
     GuardConfig* cfg = nullptr;
     CpuTopology topo{};
     CompositorMonitor* compMon = nullptr;
     StabilityEngine* engine = nullptr;
     NOTIFYICONDATAW nid{};
+    TrayNotifier notifier;
     HICON iconGreen = nullptr;
     HICON iconYellow = nullptr;
     HICON iconRed = nullptr;
@@ -4019,13 +4223,15 @@ struct TrayContext {
 static TrayContext* g_tray = nullptr;
 static UINT g_wmTaskbarCreated = 0;
 
-static bool register_tray_icon_with_retry() {
-    if (!g_tray || !g_tray->hwnd) return false;
-    for (int i = 0; i < 10; ++i) {
-        if (Shell_NotifyIconW(NIM_ADD, &g_tray->nid)) return true;
-        Sleep(400);
+static void close_tray(TrayContext& ctx, DWORD waitMs = TRAY_EXIT_WAIT_MS) {
+    if (ctx.notifier.stop(waitMs)) {
+        DestroyIcon(ctx.iconGreen);
+        DestroyIcon(ctx.iconYellow);
+        DestroyIcon(ctx.iconRed);
+        DestroyIcon(ctx.iconGray);
+        if (IsWindow(ctx.hwnd)) DestroyWindow(ctx.hwnd);
     }
-    return false;
+    g_tray = nullptr;
 }
 
 static void update_tray_icon_and_tip() {
@@ -4069,17 +4275,15 @@ static void update_tray_icon_and_tip() {
 
     g_tray->nid.hIcon = icon;
     wcsncpy_s(g_tray->nid.szTip, tip, _TRUNCATE);
-    if (!Shell_NotifyIconW(NIM_MODIFY, &g_tray->nid)) {
-        Shell_NotifyIconW(NIM_ADD, &g_tray->nid);
-    }
+    g_tray->notifier.update(g_tray->nid);
 }
 
 static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (g_wmTaskbarCreated != 0 && msg == g_wmTaskbarCreated) {
-        if (g_tray) Shell_NotifyIconW(NIM_ADD, &g_tray->nid);
+        if (g_tray) g_tray->notifier.update(g_tray->nid);
         return 0;
     }
-    if (msg == WM_TRAYICON) {
+    if (msg == WM_TRAYICON && g_tray) {
         if (LOWORD(lParam) == WM_RBUTTONUP || LOWORD(lParam) == WM_CONTEXTMENU || LOWORD(lParam) == WM_LBUTTONDBLCLK) {
             if (LOWORD(lParam) == WM_LBUTTONDBLCLK) {
                 std::wstring self = get_self_exe_path();
@@ -4151,7 +4355,7 @@ static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                         notice.dwInfoFlags = NIIF_WARNING;
                         wcscpy_s(notice.szInfoTitle, APP_NAME);
                         wcscpy_s(notice.szInfo, failure);
-                        Shell_NotifyIconW(NIM_MODIFY, &notice);
+                        g_tray->notifier.balloon(notice);
                         g_tray->autoStartCached = is_autostart_installed();
                     } else {
                         g_tray->autoStartCached = !autoStart;
@@ -4590,14 +4794,26 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR commandTail, int) {
 
         auto prevSnap = scanner.snapshot();
         double prevTime = qpc_now_ms();
+        // Draw at once. CPU figures and runaway detection still wait for a full interval: thread
+        // times advance in ~16 ms ticks, so a shorter first one would show made-up percentages.
+        TickSummary sum{};
+        bool cpuMeasured = false;
+        bool probeDrawn = false;
+        const auto draw = [&](const CompositorStats& comp) {
+            print_dashboard(cfg, topo, elevated, dbgPriv, comp, sum, engine, /*clearScreen=*/!onceMode, cpuMeasured);
+        };
+        if (!onceMode) draw(compMon.snapshot());
         while (!g_stop.load()) {
-            Sleep(onceMode ? 1200 : cfg.pollIntervalMs);
+            if (onceMode) Sleep(1200);
+            else wait_dashboard_interval(cfg.pollIntervalMs, probeDrawn, [&] { return compMon.snapshot(); }, draw);
             auto curSnap = scanner.snapshot();
             double curTime = qpc_now_ms();
             double dtSec = (curTime - prevTime) / 1000.0;
             auto comp = compMon.snapshot();
-            auto sum = engine.step(prevSnap, curSnap, dtSec);
-            print_dashboard(cfg, topo, elevated, dbgPriv, comp, sum, engine, /*clearScreen=*/!onceMode);
+            sum = engine.step(prevSnap, curSnap, dtSec);
+            cpuMeasured = true;
+            draw(comp);
+            probeDrawn = probeDrawn || comp.valid;
             prevSnap = std::move(curSnap);
             prevTime = curTime;
             if (onceMode) break;
@@ -4669,7 +4885,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR commandTail, int) {
         ctx.nid.uCallbackMessage = WM_TRAYICON;
         ctx.nid.hIcon = ctx.iconGreen;
         wcsncpy_s(ctx.nid.szTip, L"WinCompositorGuard | Initializing...", _TRUNCATE);
-        register_tray_icon_with_retry();
+        ctx.notifier.update(ctx.nid);
 
         SetTimer(hwnd, 1, 2000, nullptr);
     }
@@ -4700,13 +4916,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR commandTail, int) {
         engine.set_heal_toast_hwnd(nullptr);
         ctx.healToast.dismiss();
         KillTimer(hwnd, 1);
-        Shell_NotifyIconW(NIM_DELETE, &ctx.nid);
-        DestroyIcon(ctx.iconGreen);
-        DestroyIcon(ctx.iconYellow);
-        DestroyIcon(ctx.iconRed);
-        DestroyIcon(ctx.iconGray);
-        if (IsWindow(hwnd)) DestroyWindow(hwnd);
-        g_tray = nullptr;
+        close_tray(ctx);
     }
 
     if (guardThread.joinable()) guardThread.join();
