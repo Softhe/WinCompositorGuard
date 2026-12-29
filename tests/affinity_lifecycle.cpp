@@ -137,6 +137,7 @@ public:
     AutoHealTest() {
         check(!!shutdown, "create auto-heal shutdown event");
         cfg.autoHealDwm = true;
+        cfg.autoHealMode = AutoHealMode::Immediate;
         cfg.dwmHealSeconds = 0.01;
         engine.use_dwm_test_snapshot(snapshot);
 
@@ -193,9 +194,14 @@ public:
 void test_heal_confirmation() {
     struct Pending : AutoHealTest {
         HWND toast = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
-        Pending() {
+        explicit Pending(int advisoryCase = 0) {
             check(toast != nullptr, "create a stand-in toast window");
-            cfg.autoHealMode = AutoHealMode::Countdown;
+            cfg.autoHealMode = advisoryCase == 1 ? AutoHealMode::Notify : AutoHealMode::Countdown;
+            stats.remoteSession = advisoryCase == 2;
+            if (advisoryCase == 3) {
+                stats.dwmMaxMs = 2500.0;
+                stats.dwmHz = 0.4;
+            }
             engine.set_heal_toast_hwnd(toast);
             observe();
             observe();
@@ -211,6 +217,20 @@ void test_heal_confirmation() {
             check(!engine.pending_heal_info(), "a finished countdown is still pending");
         }
     };
+    for (int scenario : {1, 2, 3}) {
+        Pending test(scenario);
+        check(test.engine.pending_heal_info()->notifyOnly, "an advisory warning started a countdown");
+        test.observe();
+        test.expect_running("an advisory warning restarted the compositor");
+    }
+    for (bool remote : {false, true}) {
+        Pending test;
+        test.engine.request_pending_auto_heal();
+        test.stats.remoteSession = remote;
+        test.stats.dwmMaxMs = remote ? 10.0 : 2500.0;
+        test.observe();
+        test.expect_left_alone("countdown survived an ambiguous display transition");
+    }
     {
         Pending test;
         test.engine.request_pending_auto_heal();
@@ -268,9 +288,32 @@ void test_heal_confirmation() {
 }
 
 void test_observe_dwm() {
+    check(GuardConfig{}.autoHealMode == AutoHealMode::Notify, "automatic restart must be opt-in");
+    check(valid_flush_sample(2500.0) && !valid_flush_sample(3500.0), "slow flush bounds");
+    check(composition_target(60, 240) == 60 && composition_target(0, 60) == 60, "composition target");
     if (!current_interactive_session()) {
         std::cout << "Skipping DWM auto-heal checks in session 0.\n";
         return;
+    }
+    {
+        AutoHealTest test;
+        test.stats = {.dwmHz = 24.0, .dwmTargetHz = 24.0, .primaryDisplayHz = 60, .valid = true};
+        test.observe();
+        test.observe();
+        test.expect_no_recovery("normal 24 Hz cadence triggered recovery");
+        test.stats.dwmHz = 5.0;
+        test.observe();
+        test.expect_restart();
+    }
+    for (int scenario = 0; scenario < 4; ++scenario) {
+        AutoHealTest test;
+        if (scenario == 0) test.cfg.autoHealMode = AutoHealMode::Notify;
+        if (scenario == 1) test.cfg.autoHealMode = AutoHealMode::Countdown;
+        if (scenario == 2) test.stats.remoteSession = true;
+        if (scenario == 3) test.stats.dwmMaxMs = 2500.0;
+        test.observe();
+        test.observe();
+        check(WaitForSingleObject(test.child.handle(), 0) == WAIT_TIMEOUT, "unsafe headless recovery");
     }
     {
         AutoHealTest test;
@@ -371,6 +414,18 @@ void test_observe_dwm() {
 }
 
 void test_affinity(const TestMasks& masks) {
+    {
+        Child other(L"idle");
+        auto cfg = test_config();
+        StabilityEngine engine(cfg, masks.topology(), true, nullptr);
+        auto sample = compositor_sample(other);
+        sample.sessionId = current_interactive_session();
+        const Samples samples{{other.pid, sample}};
+        const auto original = read_mask(other.handle());
+        engine.step({}, samples, 1.0, nullptr, true);
+        engine.step(samples, samples, 1.0);
+        check(read_mask(other.handle()) == original, "Name alone granted compositor affinity");
+    }
     Child workload(L"idle");
     auto cfg = test_config();
     UniqueHandle shutdown(CreateEventW(nullptr, TRUE, FALSE, nullptr), CloseHandle);
@@ -406,7 +461,7 @@ void test_affinity(const TestMasks& masks) {
         set_mask(compositor, masks.baseline());
         step();
         check(read_mask(workload.handle()) == masks.oneWorkloadCpu, "workload restriction widened");
-        check(read_mask(compositor.handle()) == masks.reserved, "compositor lane was not applied");
+        check(read_mask(compositor.handle()) == (candidate.sessionId ? masks.reserved : masks.baseline()), "incorrect compositor lane for session");
         if (candidate.sessionId != 0) {
             ++candidate.creationTime;
             check(engine.restart_dwm_cleanly() == DwmRestart::Failed, "identity mismatch was not reported as a failure");
@@ -611,6 +666,15 @@ void test_compiler_throttle() {
     auto toolSample = sample_for(buildTool.pid);
     toolSample.lowerName = L"cargo.exe";
     const Samples before{{buildTool.pid, std::move(toolSample)}};
+    engine.step({}, before, 1.0);
+    expect_class(buildTool, baseline, "a later arrival was throttled without a second scan");
+    engine.step({}, before, 1.0, nullptr, /*startup=*/true);
+    expect_class(buildTool, IDLE_PRIORITY_CLASS, "startup did not throttle a known compiler");
+    check(engine.set_paused(true), "pause after startup");
+    expect_class(buildTool, baseline, "pause did not undo startup enforcement");
+    engine.step({}, before, 1.0, nullptr, /*startup=*/true);
+    expect_class(buildTool, baseline, "startup bypassed pause");
+    check(engine.set_paused(false), "resume after startup");
     engine.step(before, before, 1.0);
     check(GetPriorityClass(buildTool.handle()) == IDLE_PRIORITY_CLASS, "build tool was not throttled");
 
@@ -661,6 +725,13 @@ void test_runaway_thread() {
 
     tick();
     check(GetThreadPriority(thread) == THREAD_PRIORITY_TIME_CRITICAL, "a single hot tick demoted the thread");
+    engine.step(samples, samples, 1.0); // an idle tick in between starts the count again
+    TickSummary summary{};
+    const Samples beforeHot = samples;
+    samples.at(worker.pid).threads.at(tid).totalTime100ns += 10000000;
+    engine.step(beforeHot, samples, 1.0, &summary);
+    check(GetThreadPriority(thread) == THREAD_PRIORITY_TIME_CRITICAL, "hot ticks that are not consecutive demoted the thread");
+    check(summary.hotRunaways.size() == 1, "the dashboard summary misses the hot thread");
     tick();
     check(GetThreadPriority(thread) == THREAD_PRIORITY_BELOW_NORMAL && engine.total_neutralized() == 1,
           "a sustained time-critical spinner was not demoted");
