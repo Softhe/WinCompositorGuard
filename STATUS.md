@@ -1,14 +1,35 @@
-# WinCompositorGuard fork work — 2026-12-29
+# WinCompositorGuard fork: status, 2026-12-29
 
-Use Softhe/WinCompositorGuard as the destination for any future branches and PRs. Upstream PRs 10–14 were closed without merging. The fork already contains the original five branches. No new work has been pushed.
+All branches and PRs go to Softhe/WinCompositorGuard. Upstream PRs 10-14 were closed without merging.
 
-## Stop before tests
+## Branches
 
-The owner requested a model switch before any builds, checks, benchmarks or launches. All new integration work is untested. Earlier benchmark results apply only to the original heads.
+| Branch | Contents | State |
+|---|---|---|
+| `softhe/guard-stable` | Live Monitor, tray, update-check deadline, journal retry, confirmed auto-heal | Reviewed, fixed, tested. Merge first. |
+| `softhe/scheduling-experiment` | On top of guard-stable: starved-build relief, rules on first sight, protection at start | Reviewed, fixed, tested. Experimental until used on real hardware. |
+| `softhe/thread-index` | Fast lookup for processes with 64+ threads, on `t3/find-runtime-speedup` (1928af2) | Tested. Belongs with that branch; conflicts with the two above in `src/main.cpp`. |
 
-- softhe/guard-stable at f20473c combines monitor, tray and update changes with journal retry and deferred DWM confirmation. The name is a candidate designation only. Review PowerShell 5.1 session registration and 7.0–7.3 body timeouts. Review the merged config test file and add fault injection for journal failures and late DWM recovery.
-- softhe/scheduling-experiment builds on that candidate. 0343ba5 allows WCG_RELIEF_PERCENT=0 to isolate inheritance handling, with 25 as an unmeasured experimental default. 61595fa adds first-observation handling. 53e1c20 adds initial daemon protection. No 100 ms polling or incremental journal writes. Revisit the original README figures before publication.
-- softhe/thread-index at 7dfbc80 is separate on 1928af2. The 64-thread crossover needs measurement. Keep separate until evaluated.
-- t3/perf-hunt-10x-runtime-wins at ba9ab26 is an intermediate integration snapshot, not the current candidate.
+## Fixed in the review
 
-Next when authorized, review the new source, add regression coverage, build and run isolated suites, then compare scheduling budgets and foreground delays. Keep actual DWM recovery and Explorer disruption off the owner's desktop. Do not treat synthetic measurements as real desktop results.
+- Auto-heal was dropped when DWM was too stalled to finish a reading in 4 s. A confirming reading may now take up to 10 s.
+- Throttling a compiler on its first scan could stall a whole build. New compilers are left alone while a build is starved.
+- Relief budget is 50 percent of the workload lane, not 25: small builds under load took 16 s instead of 34 s.
+- Added tests for heal confirmation, journal retry and first-scan throttling.
+
+## Verified
+
+- Test suites: 4 of 4 pass on MSVC and g++ for all three branches.
+- Auto-heal: simulated clock only, 500 runs per case. Worst-case restart of an already recovered DWM: 97 to 17 percent. A heal takes about 2 s longer.
+- VM (Windows 11 LTSC 2024, 4 CPUs): install, tray icon and menu, pause, Live Monitor, Explorer restarts, manual DWM restart, Explorer hang, crash recovery, start without Explorer, update check, uninstall. `install.ps1` in PowerShell 5.1.
+
+## Not verified
+
+- Real hardware with a real stall, games, hybrid CPUs, HDR or multiple monitors.
+- An automatic heal of a real stall, end to end.
+- `install.ps1` against a stalled download in the final build. PowerShell 7.0-7.3 has no limit on a stalled download body.
+
+## Known and unchanged
+
+- A DWM at about 0.4 FPS is never healed, in any version.
+- The update check and `install.ps1` still point at the upstream repository.
