@@ -661,6 +661,13 @@ void test_runaway_thread() {
 
     tick();
     check(GetThreadPriority(thread) == THREAD_PRIORITY_TIME_CRITICAL, "a single hot tick demoted the thread");
+    engine.step(samples, samples, 1.0); // an idle tick in between starts the count again
+    TickSummary summary{};
+    const Samples beforeHot = samples;
+    samples.at(worker.pid).threads.at(tid).totalTime100ns += 10000000;
+    engine.step(beforeHot, samples, 1.0, &summary);
+    check(GetThreadPriority(thread) == THREAD_PRIORITY_TIME_CRITICAL, "hot ticks that are not consecutive demoted the thread");
+    check(summary.hotRunaways.size() == 1, "the dashboard summary misses the hot thread");
     tick();
     check(GetThreadPriority(thread) == THREAD_PRIORITY_BELOW_NORMAL && engine.total_neutralized() == 1,
           "a sustained time-critical spinner was not demoted");
