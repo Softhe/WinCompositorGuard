@@ -611,6 +611,15 @@ void test_compiler_throttle() {
     auto toolSample = sample_for(buildTool.pid);
     toolSample.lowerName = L"cargo.exe";
     const Samples before{{buildTool.pid, std::move(toolSample)}};
+    engine.step({}, before, 1.0);
+    expect_class(buildTool, baseline, "a later arrival was throttled without a second scan");
+    engine.step({}, before, 1.0, /*startup=*/true);
+    expect_class(buildTool, IDLE_PRIORITY_CLASS, "startup did not throttle a known compiler");
+    check(engine.set_paused(true), "pause after startup");
+    expect_class(buildTool, baseline, "pause did not undo startup enforcement");
+    engine.step({}, before, 1.0, /*startup=*/true);
+    expect_class(buildTool, baseline, "startup bypassed pause");
+    check(engine.set_paused(false), "resume after startup");
     engine.step(before, before, 1.0);
     check(GetPriorityClass(buildTool.handle()) == IDLE_PRIORITY_CLASS, "build tool was not throttled");
 
