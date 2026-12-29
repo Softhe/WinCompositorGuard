@@ -92,7 +92,7 @@ constexpr UINT ID_MENU_AUTOUPDATE      = 2012;
 constexpr UINT ID_MENU_CHECK_UPDATE    = 2013;
 constexpr UINT ID_MENU_RELOAD_CONFIG   = 2014;
 
-inline constexpr const wchar_t* GITHUB_REPO_W   = L"LoreanXavier/WinCompositorGuard";
+inline constexpr const wchar_t* GITHUB_REPO_W   = L"Softhe/WinCompositorGuard";
 inline constexpr const wchar_t* TRAY_WND_CLASS  = L"WinCompositorGuardTrayWnd";
 inline constexpr const wchar_t* TOAST_WND_CLASS = L"WinCompositorGuardHealToast";
 

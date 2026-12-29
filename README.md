@@ -2,6 +2,8 @@
 
 # WinCompositorGuard
 
+This is the Softhe fork of [WinCompositorGuard](https://github.com/LoreanXavier/WinCompositorGuard). Until the first Softhe release, build from source. The installer and update check use only Softhe releases.
+
 **A standalone Windows 10/11 daemon that stops mouse stutter, sluggish typing, and slow Alt-Tab under heavy CPU and GPU load.**
 
 <a href="https://www.patreon.com/loreanxavier"><img src="https://img.shields.io/badge/Support%20on%20Patreon-F96854?style=for-the-badge&logo=patreon&logoColor=white" alt="Support on Patreon"></a>
@@ -77,7 +79,7 @@ These numbers come from one machine in a degraded state: five days of uptime, a 
    - **P-cores without Hyper-Threading (Core Ultra 200S / 200V):** the reserved lane is a single logical CPU. If `dwm.exe` needs more room there, widen it with `dwm_core_mask`.
    - Automatically disables core isolation on `< 4` physical cores or `> 64`-thread multi-group workstations (Threadripper/EPYC) so multi-group apps are never confined to Group 0.
 
-   Only the Ryzen 7 7800X3D layout has been run on the author's own hardware. The others are covered by regression tests written from each CPU's published core and cache layout ([`tests/cpu_topology.cpp`](tests/cpu_topology.cpp)), not from captures on real machines: 7950X3D, 7950X, Strix Point, 13900K, Core Ultra 5 125H and Core Ultra 7 258V. If the guard picks the wrong core on your CPU, run `WinCompositorGuard.exe --dump-topology` and paste the output into a [bug report](https://github.com/LoreanXavier/WinCompositorGuard/issues/new/choose). It contains only the core and cache layout and becomes a new test case.
+   Only the Ryzen 7 7800X3D layout has been run on the author's own hardware. The others are covered by regression tests written from each CPU's published core and cache layout ([`tests/cpu_topology.cpp`](tests/cpu_topology.cpp)), not from captures on real machines: 7950X3D, 7950X, Strix Point, 13900K, Core Ultra 5 125H and Core Ultra 7 258V. If the guard picks the wrong core on your CPU, run `WinCompositorGuard.exe --dump-topology` and paste the output into a [bug report](https://github.com/Softhe/WinCompositorGuard/issues/new/choose). It contains only the core and cache layout and becomes a new test case.
 2. **Dynamic workload classification.** Rather than relying on a hardcoded game list, a 1 Hz `NtQuerySystemInformation(5)` delta pass detects any non-OS process using `>= 12%` of a core or `>= 512 MB` private memory and confines it to `Cores 0..N-2` via `SetProcessAffinityMask`. Heavy games, browsers, capture tools, and AI runtimes stay off the compositor core automatically.
 3. **WDDM kernel GPU priority enforcement.** Using `SeDebugPrivilege` and `gdi32.dll!D3DKMTSetProcessSchedulingPriorityClass`, the daemon sets `dwm.exe` to `D3DKMT_SCHEDULINGPRIORITYCLASS_REALTIME (5)` and caps unfocused background compute/transcode apps configured in `low_gpu_processes` (default: Python, Ollama, llama-server, FFmpeg, HandBrakeCLI) to `BELOW_NORMAL (1)`, automatically restoring them to `NORMAL (2)` when focused.
 4. **Surgical runaway thread neutralizer.** Any non-OS thread (excluding `System`, `dwm.exe`, `csrss.exe`, `audiodg.exe`) sustaining `>= 65%` of a core at `Priority 15` (time-critical) for 2 consecutive ticks has only that thread lowered to `THREAD_PRIORITY_BELOW_NORMAL`. The parent application keeps running without locking a core. The app in the foreground is reported but never demoted, and the thread gets its original priority back on Pause or Exit. Priority 16 and above is left alone by default: that range is the realtime class and MMCSS-managed audio and video threads (Pro Audio runs at 23-26), where a busy thread is doing its job. Set `runaway_include_realtime = 1` to include it.
@@ -91,18 +93,18 @@ These numbers come from one machine in a degraded state: five days of uptime, a 
 Run in PowerShell. This downloads the latest release binary into `%ProgramFiles%\WinCompositorGuard`, verifies its SHA256 hash against the release's `SHA256SUMS.txt` (and its Authenticode signature when the release is signed), registers a zero-UAC interactive logon task, and starts the tray daemon right away (user configuration stays in `%LOCALAPPDATA%\WinCompositorGuard\config.ini`). The installer stops without installing anything if the checksum is missing or does not match:
 
 ```powershell
-irm https://raw.githubusercontent.com/LoreanXavier/WinCompositorGuard/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/Softhe/WinCompositorGuard/main/install.ps1 | iex
 ```
 
 ### Option 2: Manual download
 
-1. Download `WinCompositorGuard.exe` from [Releases](https://github.com/LoreanXavier/WinCompositorGuard/releases/latest).
+1. Download `WinCompositorGuard.exe` from [Releases](https://github.com/Softhe/WinCompositorGuard/releases/latest).
 2. Double-click it (accept the UAC prompt once). A 2x2 core-grid icon appears in the system tray (check the `^` overflow tray on Windows 11); the bottom-right core shows live compositor state (green = healthy, amber = degraded, red = stalled, gray = paused).
 3. Right-click the tray icon and check **Start with Windows** so it launches silently on every boot without prompting again.
 
 ### Updates
 
-`WinCompositorGuard.exe` makes **zero background network requests** and has **no in-app binary downloader**. Clicking **Check for Updates** in the tray menu performs a single read-only version check against GitHub Releases, gives up after 10 seconds if the connection is too bad, and offers to open the Releases page in your browser. To update, re-run `install.ps1` (which verifies `SHA256SUMS.txt`), download a new release manually, or build from source. Every release binary also includes a GitHub build provenance attestation (`gh attestation verify WinCompositorGuard.exe --repo LoreanXavier/WinCompositorGuard`).
+`WinCompositorGuard.exe` makes **zero background network requests** and has **no in-app binary downloader**. Clicking **Check for Updates** in the tray menu performs a single read-only version check against GitHub Releases, gives up after 10 seconds if the connection is too bad, and offers to open the Releases page in your browser. To update, re-run `install.ps1` (which verifies `SHA256SUMS.txt`), download a new release manually, or build from source. Every release binary also includes a GitHub build provenance attestation (`gh attestation verify WinCompositorGuard.exe --repo Softhe/WinCompositorGuard`).
 
 `--install` and `--uninstall` request a clean shutdown from a running tray or silent instance before making changes (and also support graceful `WM_CLOSE` handoff for running v1.0.0–v1.0.2 tray instances). Setup stops with exit code 2 if a legacy headless/silent instance has no compatible shutdown channel, 3 if it exits without completing the handoff, or 4 if setup cannot confirm shutdown. If a legacy headless instance cannot be stopped cleanly, disable the **WinCompositorGuard** task in Task Scheduler, reboot, then retry setup.
 
@@ -184,7 +186,7 @@ A value the guard cannot use (text where a number belongs, a threshold outside i
 Requires Windows 10/11 x64 and either MinGW-w64 (`g++` with C++20) or Visual Studio 2022 Build Tools (`cl.exe` / CMake).
 
 ```powershell
-git clone https://github.com/LoreanXavier/WinCompositorGuard.git
+git clone https://github.com/Softhe/WinCompositorGuard.git
 cd WinCompositorGuard
 .\build.ps1 -Strip
 ```

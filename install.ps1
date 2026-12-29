@@ -1,10 +1,10 @@
 # One-line idempotent installer / updater for WinCompositorGuard
 # Safe to run repeatedly; legacy headless/silent instances through v1.0.2 require the reboot procedure below.
 # Usage:
-#   irm https://raw.githubusercontent.com/LoreanXavier/WinCompositorGuard/main/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/Softhe/WinCompositorGuard/main/install.ps1 | iex
 $ErrorActionPreference = "Stop"
 
-$repo = "LoreanXavier/WinCompositorGuard"
+$repo = "Softhe/WinCompositorGuard"
 
 # Prefer the full long path under $env:LOCALAPPDATA\Temp to avoid Windows PowerShell 5.1
 # issues with 8.3 short paths (e.g. C:\Users\USERNA~1) when usernames contain spaces.
@@ -14,28 +14,40 @@ if (-not [System.IO.Directory]::Exists($tempDir)) {
 }
 $tempExe = Join-Path $tempDir "WinCompositorGuard-setup.exe"
 
-# Give up after 30 seconds without an answer or without new data. A slow download that keeps moving is
-# never cut off. -TimeoutSec only covers the wait for the headers; the gaps in a download need
-# -OperationTimeoutSeconds (PowerShell 7.4+) or, in Windows PowerShell 5.1, the read timeout of the
-# underlying request, which its cmdlets do not expose.
-$webLimits = @{ TimeoutSec = 30 }
-if ((Get-Command Invoke-WebRequest).Parameters.ContainsKey("OperationTimeoutSeconds")) {
-    $webLimits.OperationTimeoutSeconds = 30
-} elseif ($PSVersionTable.PSVersion.Major -lt 6) {
-    class WcgRequestCreator : System.Net.IWebRequestCreate {
-        [System.Net.WebRequest] Create([uri]$uri) {
-            $request = [System.Net.WebRequest]::CreateDefault($uri)
-            $request.ReadWriteTimeout = 30000
-            return $request
+# Bound the wait for headers and each read separately, including on PowerShell 7.0-7.3.
+Add-Type -AssemblyName System.Net.Http
+function Receive-WcgAsset {
+    param([Parameter(Mandatory)][uri]$Uri, [string]$OutFile, [int]$TimeoutSeconds = 30)
+    $client = [System.Net.Http.HttpClient]::new()
+    $response = $stream = $output = $null
+    try {
+        $client.Timeout = [TimeSpan]::FromSeconds($TimeoutSeconds)
+        $client.DefaultRequestHeaders.UserAgent.ParseAdd("WinCompositorGuard-Installer")
+        $response = $client.GetAsync($Uri, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+        $null = $response.EnsureSuccessStatusCode()
+        $stream = $response.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
+        if ($OutFile) { $output = [IO.File]::Create($OutFile) }
+        else { $output = [IO.MemoryStream]::new() }
+        $buffer = [byte[]]::new(65536)
+        do {
+            $read = $stream.ReadAsync($buffer, 0, $buffer.Length)
+            if (-not $read.Wait($client.Timeout)) { throw "Download stalled for $TimeoutSeconds seconds." }
+            $count = $read.GetAwaiter().GetResult()
+            if ($count) { $output.Write($buffer, 0, $count) }
+        } while ($count)
+        $length = $response.Content.Headers.ContentLength
+        if ($null -ne $length -and $length -ne $output.Length) { throw "Incomplete download." }
+        if (-not $OutFile) { [Text.Encoding]::UTF8.GetString($output.ToArray()) }
+    } finally {
+        foreach ($resource in $output, $stream, $response, $client) {
+            if ($null -ne $resource) { $resource.Dispose() }
         }
-    }
-    foreach ($prefix in "https://api.github.com/repos/$repo/", "https://github.com/$repo/") {
-        $null = [System.Net.WebRequest]::RegisterPrefix($prefix, [WcgRequestCreator]::new())
     }
 }
 
 Write-Host "Fetching latest release metadata from github.com/$repo..."
-$release = Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases/latest" -Headers @{ "User-Agent" = "WinCompositorGuard-Installer" } @webLimits
+$release = Receive-WcgAsset -Uri "https://api.github.com/repos/$repo/releases/latest" | ConvertFrom-Json
+
 $asset = $release.assets | Where-Object { $_.name -eq "WinCompositorGuard.exe" } | Select-Object -First 1
 if (-not $asset) {
     throw "No WinCompositorGuard.exe asset found in release $($release.tag_name)."
@@ -43,7 +55,7 @@ if (-not $asset) {
 
 try {
     Write-Host "Downloading WinCompositorGuard $($release.tag_name)..."
-    Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $tempExe -UseBasicParsing @webLimits
+    Receive-WcgAsset -Uri $asset.browser_download_url -OutFile $tempExe
 
     # Verify SHA256 against SHA256SUMS.txt before executing (handles PowerShell 5.1 byte[] Content).
     # A release without a usable checksum is refused: the binary is about to run elevated.
@@ -51,8 +63,7 @@ try {
     if (-not $sumAsset) {
         throw "Release $($release.tag_name) has no SHA256SUMS.txt, so the download cannot be verified. Nothing was installed."
     }
-    $sumResp = Invoke-WebRequest -Uri $sumAsset.browser_download_url -UseBasicParsing @webLimits
-    $sums = if ($sumResp.Content -is [byte[]]) { [System.Text.Encoding]::UTF8.GetString($sumResp.Content) } else { [string]$sumResp.Content }
+    $sums = Receive-WcgAsset -Uri $sumAsset.browser_download_url
     $matchLine = ($sums -split "`r?`n" | Where-Object { $_ -match "^[0-9a-fA-F]{64}\s+\*?WinCompositorGuard\.exe\s*$" } | Select-Object -First 1)
     if (-not $matchLine) {
         throw "SHA256SUMS.txt in release $($release.tag_name) has no entry for WinCompositorGuard.exe. Nothing was installed."

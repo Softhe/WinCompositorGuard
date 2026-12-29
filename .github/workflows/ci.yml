@@ -29,6 +29,14 @@ jobs:
         shell: pwsh
         run: ctest --test-dir build -C Release --output-on-failure
 
+      - name: Test installer transport in both PowerShell editions
+        shell: pwsh
+        run: |
+          powershell.exe -NoProfile -File tests/installer_transport.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pwsh -NoProfile -File tests/installer_transport.ps1
+          exit $LASTEXITCODE
+
       - name: Smoke test CLI
         shell: pwsh
         run: |
